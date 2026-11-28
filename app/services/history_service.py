@@ -416,13 +416,13 @@ class HistoryService:
         )
 
         if exclude_api:
-            from sqlalchemy import not_, or_, and_
+            from sqlalchemy import not_, or_
             methods = ['GET %', 'POST %', 'PUT %', 'PATCH %', 'DELETE %', 'HEAD %', 'OPTIONS %']
             api_conditions = []
             if hasattr(ModelClass, 'api_name'):
-                api_conditions.append(or_(*[ModelClass.api_name.like(m) for m in methods]))
+                api_conditions.append(or_(*[func.coalesce(ModelClass.api_name, '').like(m) for m in methods]))
             if hasattr(ModelClass, 'url'):
-                api_conditions.append(or_(*[ModelClass.url.like(m) for m in methods]))
+                api_conditions.append(or_(*[func.coalesce(ModelClass.url, '').like(m) for m in methods]))
             if api_conditions:
                 query = query.filter(not_(or_(*api_conditions)))
 
@@ -432,6 +432,8 @@ class HistoryService:
             )
             if schedule_type == 'suite' and project_id is not None:
                 query = query.filter(ScheduleModel.target_id == project_id)
+            elif schedule_type == 'feature' and project_id is not None:
+                query = query.filter((ModelClass.project_id == project_id) | (ScheduleModel.target_id == project_id))
             elif project_id is not None:
                 query = query.filter(ModelClass.project_id == project_id)
         elif project_id is not None:
