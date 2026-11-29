@@ -11,7 +11,7 @@ class Settings(BaseSettings):
     DATABASE_URL: str
     SECRET_KEY: str
     ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 120
     API_BASE_URL: str = "http://127.0.0.1:8000"
     FRONTEND_BASE_URL: str = "http://localhost:5173"
     INTERNAL_GATEWAY_URL: str = "http://flow-frontend" # For Docker internal rewrite
