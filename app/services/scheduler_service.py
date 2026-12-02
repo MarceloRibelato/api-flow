@@ -718,9 +718,11 @@ def purge_history_job():
             if perf_deleted:
                 logger.info(f"📊 Company {company.id}: Deleted {perf_deleted} performance results.")
                 
-        # Trigger pg_partman maintenance on PostgreSQL if extension exists
+        # Trigger pg_partman maintenance on PostgreSQL if extension exists and ensure DEFAULT partitions
         try:
             if db.bind and "postgresql" in str(db.bind.dialect.name):
+                from app.database import ensure_history_partitions
+                ensure_history_partitions(db.bind)
                 db.execute(text("SELECT partman.run_maintenance();"))
                 db.commit()
                 logger.info("🔧 pg_partman run_maintenance executed.")

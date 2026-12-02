@@ -67,6 +67,8 @@ async def lifespan(app: FastAPI):
             logger.info(f"Tentativa de conexão com DB ({i+1}/{max_retries})...")
             # Create missing tables via SQLAlchemy (schema evolutions are managed by Alembic)
             Base.metadata.create_all(bind=engine)
+            from app.database import ensure_history_partitions
+            ensure_history_partitions(engine)
             logger.info("Tabelas verificadas/criadas via metadata sqlalchemy")
 
             # CRITICAL: Dispose engine to release connections before Alembic takes over

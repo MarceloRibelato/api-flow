@@ -1,4 +1,4 @@
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from app.config import settings
@@ -72,3 +72,35 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+PARTITIONED_HISTORY_TABLES = (
+    "api_execution_history",
+    "web_execution_history",
+    "mobile_execution_history",
+    "performance_test_results",
+)
+
+
+def ensure_history_partitions(target_engine=None) -> None:
+    """
+    Ensures every partitioned history table on PostgreSQL has a DEFAULT partition
+    so inserts never fail with CheckViolation when pg_partman hasn't created
+    the current month's partition yet.
+    """
+    eng = target_engine or engine
+    if not eng or eng.dialect.name != "postgresql":
+        return
+
+    with eng.begin() as conn:
+        for tbl in PARTITIONED_HISTORY_TABLES:
+            is_partitioned = conn.execute(
+                text(
+                    "SELECT 1 FROM pg_class c "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname = 'public' AND c.relname = :tbl AND c.relkind = 'p'"
+                ),
+                {"tbl": tbl},
+            ).scalar()
+            if is_partitioned:
+                conn.execute(text(f"CREATE TABLE IF NOT EXISTS {tbl}_default PARTITION OF {tbl} DEFAULT;"))

@@ -215,8 +215,21 @@ class HistoryService:
             )
             db_objects.append(db_history)
 
-        db.bulk_save_objects(db_objects)
-        db.commit()
+        try:
+            db.bulk_save_objects(db_objects)
+            db.commit()
+        except Exception as save_err:
+            db.rollback()
+            if "no partition of relation" in str(save_err).lower():
+                try:
+                    from app.database import ensure_history_partitions
+                    ensure_history_partitions(db.get_bind())
+                    db.bulk_save_objects(db_objects)
+                    db.commit()
+                    return
+                except Exception:
+                    db.rollback()
+            raise
 
     @staticmethod
     def _filter_variables(history: ExecutionHistoryCreate):

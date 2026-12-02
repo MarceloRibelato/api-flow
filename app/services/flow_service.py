@@ -649,7 +649,7 @@ class FlowService:
         valid_node_ids = {str(n.id) for n in (data.nodes or [])}
         
         for nid, c in (data.cardData or {}).items():
-            if str(nid) not in valid_node_ids:
+            if str(nid) not in valid_node_ids and str(nid) != "__flowMeta":
                 continue # Ignora dados de cards órfãos (que foram deletados do frontend mas ficaram no cardData)
                 
             # Ensure complex fields are converted to dict/list for JSON storage
@@ -1296,7 +1296,10 @@ class FlowService:
             FeatureModel, FeatureModel.id == FlowDB.project_id
         ).join(
             ProductModel, ProductModel.id == FeatureModel.product_id
-        ).filter(FlowDB.company_id == company_id).all()
+        ).filter(
+            FlowDB.company_id == company_id,
+            FlowCardDataDB.node_id != "__flowMeta"
+        ).all()
         
         flow_ids = list({c.flow_id for c, f, p in results})
         edges_db = db.query(FlowEdgeDB).filter(FlowEdgeDB.flow_id.in_(flow_ids)).all() if flow_ids else []

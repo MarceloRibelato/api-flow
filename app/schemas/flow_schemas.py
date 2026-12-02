@@ -117,7 +117,9 @@ class EnvSpecificData(BaseModel):
     e2eSteps: List[Dict[str, Any]] = []
 
 class CardDataSchema(BaseModel):
-    name: str = Field(..., description="Nome do card")
+    model_config = ConfigDict(extra="ignore")
+
+    name: str = Field("Card", description="Nome do card")
     color: str = Field("#10b981", description="Cor do card")
     nodeType: Optional[str] = Field("api", description="Tipo do nó: api, database, queue, etc")
     description: str = Field("", description="Descrição detalhada")
