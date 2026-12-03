@@ -1041,11 +1041,29 @@ class _WebInspectorServiceImpl:
                         if not found:
                             raise ValueError(f"Texto '{expected_val}' não foi encontrado na página.")
 
-                elif operator in ("hidden", "not_visible"):
+                elif operator in ("hidden", "not_visible", "not_displayed"):
                     if selector:
                         await page.locator(selector).first.wait_for(state="hidden", timeout=timeout_val)
                     else:
                         raise ValueError("Seletor obrigatório para validação 'hidden'.")
+
+                elif operator == "enabled":
+                    if selector:
+                        loc = page.locator(selector).first
+                        await loc.wait_for(state="attached", timeout=timeout_val)
+                        if not await loc.is_enabled(timeout=timeout_val):
+                            raise ValueError(f"Elemento '{selector}' está desabilitado (esperado: habilitado).")
+                    else:
+                        raise ValueError("Seletor obrigatório para validação 'enabled'.")
+
+                elif operator == "disabled":
+                    if selector:
+                        loc = page.locator(selector).first
+                        await loc.wait_for(state="attached", timeout=timeout_val)
+                        if await loc.is_enabled(timeout=timeout_val):
+                            raise ValueError(f"Elemento '{selector}' está habilitado (esperado: desabilitado/inativo).")
+                    else:
+                        raise ValueError("Seletor obrigatório para validação 'disabled'.")
 
                 elif operator == "equals":
                     if selector:

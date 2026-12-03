@@ -1400,7 +1400,9 @@ class AppiumExecutorService:
                     if not el or not el.is_enabled():
                         raise AssertionError(f"Element '{selector}' is not enabled")
                 elif operator == 'disabled':
-                    if el and el.is_enabled():
+                    if not el:
+                        raise AssertionError(f"Element '{selector}' not found to verify disabled state")
+                    if el.is_enabled():
                         raise AssertionError(f"Element '{selector}' should be disabled")
 
             elif step_type == 'assert_visual':

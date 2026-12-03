@@ -1208,12 +1208,32 @@ class PlaywrightExecutorService:
                             else:
                                 raise ValueError(f"Text '{expected_value}' not found on page")
                                 
-                    elif operator == 'hidden':
+                    elif operator in ('hidden', 'not_visible', 'not_displayed'):
                         if selector:
                             await target.locator(selector).first.wait_for(state="hidden", timeout=timeout)
                             step_result["text"] = f"Assertion passed: {selector} is hidden"
                         else:
                             raise ValueError("Selector is missing for 'hidden' assertion")
+
+                    elif operator == 'enabled':
+                        if selector:
+                            loc = target.locator(selector).first
+                            await loc.wait_for(state="attached", timeout=timeout)
+                            if not await loc.is_enabled(timeout=timeout):
+                                raise ValueError(f"Assertion failed: {selector} is disabled (expected enabled)")
+                            step_result["text"] = f"Assertion passed: {selector} is enabled"
+                        else:
+                            raise ValueError("Selector is missing for 'enabled' assertion")
+
+                    elif operator == 'disabled':
+                        if selector:
+                            loc = target.locator(selector).first
+                            await loc.wait_for(state="attached", timeout=timeout)
+                            if await loc.is_enabled(timeout=timeout):
+                                raise ValueError(f"Assertion failed: {selector} is enabled (expected disabled)")
+                            step_result["text"] = f"Assertion passed: {selector} is disabled"
+                        else:
+                            raise ValueError("Selector is missing for 'disabled' assertion")
                             
                     elif operator == 'equals':
                         if selector == 'dialog.message':
