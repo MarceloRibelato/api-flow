@@ -1098,13 +1098,17 @@ class FlowService:
 
         flow = query.first()
         if not flow and project_id and not flow_id:
-            # Fallback: try matching FlowDB.id == project_id first (when caller passed flow.id in the path),
-            # then fall back to latest flow for this project_id regardless of flow_type
-            by_id_query = db.query(FlowDB).filter(FlowDB.id == project_id)
-            if company_id:
-                by_id_query = by_id_query.filter(FlowDB.company_id == company_id)
-            flow = by_id_query.first()
-            if not flow:
+            # Only treat path param as FlowDB.id when no FeatureModel exists with this ID,
+            # so a brand-new feature with no flow of this flow_type never loads another flow.
+            is_feature = db.query(FeatureModel.id).filter(FeatureModel.id == project_id).first() is not None
+            if not is_feature:
+                by_id_query = db.query(FlowDB).filter(FlowDB.id == project_id)
+                if flow_type:
+                    by_id_query = by_id_query.filter(FlowDB.flow_type == flow_type)
+                if company_id:
+                    by_id_query = by_id_query.filter(FlowDB.company_id == company_id)
+                flow = by_id_query.first()
+            if not flow and not flow_type:
                 fallback_query = db.query(FlowDB).filter(FlowDB.project_id == project_id)
                 if company_id:
                     fallback_query = fallback_query.filter(FlowDB.company_id == company_id)

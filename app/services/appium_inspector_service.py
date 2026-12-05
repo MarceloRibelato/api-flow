@@ -369,11 +369,21 @@ class AppiumInspectorService:
             logger.error(f"🔍 [Inspector] XML Parse failed: {e}")
             return []
 
+    @staticmethod
+    def _xpath_literal(value: str) -> str:
+        """Return a quote-safe XPath string literal."""
+        if "'" not in value:
+            return f"'{value}'"
+        if '"' not in value:
+            return f'"{value}"'
+        parts = value.split("'")
+        return "concat(" + ", \"'\", ".join(f"'{p}'" for p in parts) + ")"
+
     @classmethod
     def generate_selectors_for_element(cls, session_id: str, lws_id: str = None, text: str = None) -> dict:
         """
-        Mock AI logic for mobile selector generation using basic attributes.
-        In a real scenario, this would use LLM like WebInspectorService does.
+        Generates prioritized, quote-safe mobile selector candidates for an inspected element,
+        ordering native unique identifiers ahead of text/heuristic fallbacks.
         """
         snapshot = cls.get_snapshot(session_id)
         tree = snapshot.get("tree", [])
@@ -393,93 +403,137 @@ class AppiumInspectorService:
             return {"success": False, "error": "Element not found on current screen."}
             
         selectors = []
+        seen_values = set()
+
+        def add_candidate(val: str, strategy: str, stability: str, priority: int):
+            if not val or val in seen_values:
+                return
+            seen_values.add(val)
+            selectors.append({
+                "value": val,
+                "strategy": strategy,
+                "stability": stability,
+                "priority": priority,
+                "count": 1,
+            })
+
         text_val = (target_node.get("text") or "").strip()
         desc_val = (target_node.get("content_desc") or "").strip()
         res_val = (target_node.get("resource_id") or "").strip()
         name_val = (target_node.get("name") or "").strip()
         label_val = (target_node.get("label") or "").strip()
+        hint_val = (target_node.get("hint") or "").strip()
+        placeholder_val = (target_node.get("placeholder") or "").strip()
+        cls_name = (target_node.get("class") or "*").strip() or "*"
 
         # Sanitize accessibility tab index suffixes (e.g. "Guia 1 de 2", "Tab 2 of 4") universally
         import re
         desc_no_tab = re.sub(r'Guia \d+ de \d+|Tab \d+ of \d+', '', desc_val, flags=re.IGNORECASE).strip() if desc_val else ""
         text_no_tab = re.sub(r'Guia \d+ de \d+|Tab \d+ of \d+', '', text_val, flags=re.IGNORECASE).strip() if text_val else ""
 
-        # Sanitize multiline strings
         desc_first_line = " ".join(desc_no_tab.splitlines()[0].split()) if desc_no_tab else ""
         desc_clean = " ".join(desc_no_tab.split()) if desc_no_tab else ""
         text_first_line = " ".join(text_no_tab.splitlines()[0].split()) if text_no_tab else ""
         text_clean = " ".join(text_no_tab.split()) if text_no_tab else ""
-        
-        # Dynamic Action Line Extraction for merged React Native / Flutter container nodes (Universal for ANY app)
+
+        # 1. Native Unique Identifiers (Highest Stability)
+        if res_val:
+            add_candidate(f"id={res_val}", "id", "high", 1)
+            add_candidate(f"//*[@resource-id={cls._xpath_literal(res_val)}]", "xpath", "high", 1)
+        if desc_clean and len(desc_clean) < 60:
+            add_candidate(f"accessibility_id={desc_clean}", "accessibility_id", "high", 1)
+            add_candidate(f"//*[@content-desc={cls._xpath_literal(desc_clean)}]", "xpath", "high", 1)
+        elif desc_first_line and len(desc_first_line) < 60:
+            add_candidate(f"accessibility_id={desc_first_line}", "accessibility_id", "high", 1)
+        if name_val and name_val != text_clean:
+            add_candidate(f"accessibility_id={name_val}", "accessibility_id", "high", 1)
+
+        # 2. Exact Input Hints / Placeholders & Exact Text (Medium Stability)
+        if hint_val:
+            add_candidate(f"//{cls_name}[@hint={cls._xpath_literal(hint_val)}]", "xpath", "medium", 2)
+        if placeholder_val:
+            add_candidate(f"//{cls_name}[@placeholder={cls._xpath_literal(placeholder_val)}]", "xpath", "medium", 2)
+        if text_clean and len(text_clean) < 80:
+            add_candidate(f"//{cls_name}[@text={cls._xpath_literal(text_clean)}]", "xpath", "medium", 2)
+        if label_val and label_val != text_clean:
+            add_candidate(f"//*[@label={cls._xpath_literal(label_val)}]", "xpath", "medium", 2)
+
+        # 3. Multiline / Compound Accessibility & Action Keyword Heuristics (Fallback)
         desc_lines = [l.strip() for l in desc_val.splitlines() if l.strip()] if desc_val else []
         text_lines = [l.strip() for l in text_val.splitlines() if l.strip()] if text_val else []
 
-        full_clean = f"{desc_clean} {text_clean}".strip()
+        if desc_first_line and '\n' in desc_val:
+            add_candidate(f"//*[contains(@content-desc, {cls._xpath_literal(desc_first_line)})]", "xpath", "medium", 3)
+        if text_first_line and '\n' in text_val:
+            add_candidate(f"//*[contains(@text, {cls._xpath_literal(text_first_line)})]", "xpath", "medium", 3)
 
-        # Sub-token & Action Keyword Extraction for Compound Accessibility Strings
-        # Handles React Native / Flutter compound modal nodes like "Bomba teste A...btn_confirm_pumpConfirmar bomba" or "Código do motorista inválido!... Ok, entendi"
-        action_match = re.search(r'(btn_[a-zA-Z0-9_]+|confirm[a-zA-Z]*|salvar|continuar|avançar|ok[,\s]*entendi|ok|entendi|fechar|cancelar|sim|não|voltar|abastecer|bomba[^\n]*)', full_clean, flags=re.IGNORECASE)
-        if action_match:
-            act_kw = action_match.group(1).strip()
-            if len(act_kw) >= 2:
-                selectors.append({"value": f"//*[contains(translate(@text, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), '{act_kw.lower()}')]", "strategy": "xpath", "count": 1})
-                selectors.append({"value": f"//*[contains(translate(@content-desc, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), '{act_kw.lower()}')]", "strategy": "xpath", "count": 1})
-
-        # Multiline strings in modals/cards: LAST LINE is almost always the action button (e.g. "Ok, entendi")
         if len(text_lines) > 1:
             last_text = " ".join(text_lines[-1].split())
             if last_text and len(last_text) < 40:
-                selectors.append({"value": f"//*[contains(@text, '{last_text}')]", "strategy": "xpath", "count": 1})
+                add_candidate(f"//*[contains(@text, {cls._xpath_literal(last_text)})]", "xpath", "medium", 3)
         elif text_clean and len(text_clean.split()) > 3:
-            words = text_clean.split()
-            last_words = " ".join(words[-2:])
+            last_words = " ".join(text_clean.split()[-2:])
             if len(last_words) < 30:
-                selectors.append({"value": f"//*[contains(@text, '{last_words}')]", "strategy": "xpath", "count": 1})
+                add_candidate(f"//*[contains(@text, {cls._xpath_literal(last_words)})]", "xpath", "low", 4)
 
         if len(desc_lines) > 1:
             last_desc = " ".join(desc_lines[-1].split())
             if last_desc and len(last_desc) < 40:
-                selectors.append({"value": f"//*[contains(@content-desc, '{last_desc}')]", "strategy": "xpath", "count": 1})
-                selectors.append({"value": f"accessibility_id={last_desc}", "strategy": "accessibility_id", "count": 1})
+                add_candidate(f"//*[contains(@content-desc, {cls._xpath_literal(last_desc)})]", "xpath", "medium", 3)
+                add_candidate(f"accessibility_id={last_desc}", "accessibility_id", "medium", 3)
         elif desc_clean and len(desc_clean.split()) > 3:
-            words = desc_clean.split()
-            last_words = " ".join(words[-2:])
+            last_words = " ".join(desc_clean.split()[-2:])
             if len(last_words) < 30:
-                selectors.append({"value": f"//*[contains(@content-desc, '{last_words}')]", "strategy": "xpath", "count": 1})
-                selectors.append({"value": f"accessibility_id={last_words}", "strategy": "accessibility_id", "count": 1})
+                add_candidate(f"//*[contains(@content-desc, {cls._xpath_literal(last_words)})]", "xpath", "low", 4)
 
-        # 1. Native Strategies (High Performance)
-        if res_val:
-            selectors.append({"value": f"id={res_val}", "strategy": "id", "count": 1})
-        if desc_clean and len(desc_clean) < 40:
-            selectors.append({"value": f"accessibility_id={desc_clean}", "strategy": "accessibility_id", "count": 1})
-        elif desc_first_line and len(desc_first_line) < 40:
-            selectors.append({"value": f"accessibility_id={desc_first_line}", "strategy": "accessibility_id", "count": 1})
-            
-        # 2. Universal & Contains XPath Fallback (Android + iOS)
-        if desc_first_line and '\n' in desc_val:
-            selectors.append({"value": f"//*[contains(@content-desc, '{desc_first_line}')]", "strategy": "xpath", "count": 1})
-        if text_first_line and '\n' in text_val:
-            selectors.append({"value": f"//*[contains(@text, '{text_first_line}')]", "strategy": "xpath", "count": 1})
+        full_clean = f"{desc_clean} {text_clean}".strip()
+        action_match = re.search(r'(btn_[a-zA-Z0-9_]+|confirm[a-zA-Z]*|salvar|continuar|avançar|ok[,\s]*entendi|ok|entendi|fechar|cancelar|sim|não|voltar|abastecer|bomba[^\n]*)', full_clean, flags=re.IGNORECASE)
+        if action_match:
+            act_kw = action_match.group(1).strip()
+            if len(act_kw) >= 2:
+                kw_lit = cls._xpath_literal(act_kw.lower())
+                add_candidate(f"//*[contains(translate(@text, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), {kw_lit})]", "xpath", "low", 4)
+                add_candidate(f"//*[contains(translate(@content-desc, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), {kw_lit})]", "xpath", "low", 4)
 
         val_to_use = text_clean or desc_clean or res_val or name_val or label_val
         if val_to_use:
-            uni_xpath = f"//*[@resource-id='{val_to_use}' or @name='{val_to_use}' or @label='{val_to_use}' or @text='{val_to_use}' or @content-desc='{val_to_use}']"
-            selectors.append({"value": uni_xpath, "strategy": "xpath", "count": 1})
-            
+            val_lit = cls._xpath_literal(val_to_use)
+            uni_xpath = f"//*[@resource-id={val_lit} or @name={val_lit} or @label={val_lit} or @text={val_lit} or @content-desc={val_lit}]"
+            add_candidate(uni_xpath, "xpath", "medium", 3)
+
         if not selectors:
-            selectors.append({"value": f"//{target_node.get('class', '*')}", "strategy": "xpath", "count": 1})
+            add_candidate(f"//{cls_name}", "xpath", "low", 5)
 
         # Validate real match counts against live driver (cap at first 8 candidates for speed)
         executor = _active_sessions.get(session_id)
         if executor and executor._driver:
+            target_bounds = target_node.get("bounds") or {}
             for sel in selectors[:8]:
                 try:
                     matches = executor._find_elements(sel["value"], timeout_ms=400)
                     sel["count"] = len(matches) if matches is not None else 0
+                    # If ambiguous XPath, try generating a positional disambiguation (xpath)[idx]
+                    if sel["count"] > 1 and sel["strategy"] == "xpath" and not sel["value"].startswith("("):
+                        matched_idx = None
+                        for idx, m in enumerate(matches, start=1):
+                            try:
+                                loc = m.location
+                                if abs(loc.get("x", -999) - target_bounds.get("x", 0)) <= 4 and abs(loc.get("y", -999) - target_bounds.get("y", 0)) <= 4:
+                                    matched_idx = idx
+                                    break
+                            except Exception:
+                                continue
+                        if matched_idx is not None:
+                            pos_xpath = f"({sel['value']})[{matched_idx}]"
+                            add_candidate(pos_xpath, "xpath", "medium", sel["priority"] + 1)
                 except Exception:
                     pass
-            selectors.sort(key=lambda s: (0 if s.get("count") == 1 else (1 if (s.get("count") or 0) > 1 else 2)))
+            selectors.sort(key=lambda s: (
+                0 if s.get("count") == 1 else (1 if (s.get("count") or 0) > 1 else 2),
+                s.get("priority", 5),
+            ))
+        else:
+            selectors.sort(key=lambda s: s.get("priority", 5))
             
         return {"success": True, "selectors": selectors}
 

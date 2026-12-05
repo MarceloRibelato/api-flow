@@ -15,7 +15,9 @@ class FeatureService:
             product = db.query(ProductModel).filter(ProductModel.team_id == product_id, ProductModel.company_id == company_id).first()
             if product:
                 return product
-        # Fallback 2: first product of the company
+            if not auto_create:
+                return None
+        # Fallback 2: first product of the company (only when product_id was omitted or auto_create=True)
         product = db.query(ProductModel).filter(ProductModel.company_id == company_id).first()
         if product:
             return product
