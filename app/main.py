@@ -38,12 +38,14 @@ from app.routes.hitl_routes import router as hitl_router
 from app.routes.audit_routes import router as audit_router
 from app.routes.mock_routes import router as mock_router
 from app.routes.team_routes import router as team_router
+from app.routes.dast_routes import router as dast_router
 
 # Ensure models are loaded for create_all
 import app.models.hitl_models
 import app.models.audit_models
 import app.models.team_models
 import app.models.mock_models
+import app.models.dast_models
 
 # ===== CONFIGURAÇÃO DE LOGGING =====
 setup_logging()
@@ -259,6 +261,8 @@ app.include_router(mock_router)
 app.include_router(mock_router, prefix="/api")
 app.include_router(team_router)
 app.include_router(team_router, prefix="/api")
+app.include_router(dast_router)
+app.include_router(dast_router, prefix="/api")
 
 # Dashboard Router
 from app.routes.dashboard_routes import router as dashboard_router

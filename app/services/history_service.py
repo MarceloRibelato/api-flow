@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime, time, timedelta, timezone
 from typing import Optional, Union
 
-from sqlalchemy import distinct, func, case
+from sqlalchemy import and_, distinct, func, case, or_
 from sqlalchemy.orm import Session
 
 from app.models.api_test_history_models import (
@@ -422,7 +422,8 @@ class HistoryService:
             func.sum(case((ModelClass.error_message == None, 1), else_=0)).label('success_requests'),
             func.sum(case((ModelClass.error_message != None, 1), else_=0)).label('failed_requests'),
             func.sum(ModelClass.response_time).label('duration_ms'),
-            func.max(ModelClass.execution_type).label('execution_type')
+            func.max(ModelClass.execution_type).label('execution_type'),
+            func.max(ModelClass.schedule_id).label('schedule_id')
         ).join(UserDB, ModelClass.user_id == UserDB.id).filter(
             UserDB.company_id == company_id,
             ModelClass.batch_id != None
@@ -449,11 +450,29 @@ class HistoryService:
                 query = query.filter((ModelClass.project_id == project_id) | (ScheduleModel.target_id == project_id))
             elif project_id is not None:
                 query = query.filter(ModelClass.project_id == project_id)
-        elif project_id is not None:
-            query = query.filter(ModelClass.project_id == project_id)
-        
-        if flow_id is not None:
-            query = query.filter(ModelClass.flow_id == str(flow_id))
+        elif project_id is not None and flow_id is not None and ModelClass is ApiExecutionHistory and str(flow_id).isdigit():
+            from app.models.flow_models import FlowDB
+            direct_flow = db.query(FlowDB.id).filter(
+                FlowDB.id == int(flow_id),
+                FlowDB.project_id == project_id,
+            ).first()
+            if direct_flow:
+                query = query.filter(
+                    ModelClass.project_id == project_id,
+                    ModelClass.flow_id == str(flow_id),
+                )
+            else:
+                query = query.filter(
+                    or_(
+                        and_(ModelClass.project_id == project_id, ModelClass.flow_id == str(flow_id)),
+                        ModelClass.project_id == int(flow_id),
+                    )
+                )
+        else:
+            if project_id is not None:
+                query = query.filter(ModelClass.project_id == project_id)
+            if flow_id is not None:
+                query = query.filter(ModelClass.flow_id == str(flow_id))
 
         query = query.group_by(clean_batch_expr)
         
@@ -471,7 +490,8 @@ class HistoryService:
                         func.sum(case((AltModel.error_message == None, 1), else_=0)).label('success_requests'),
                         func.sum(case((AltModel.error_message != None, 1), else_=0)).label('failed_requests'),
                         func.sum(AltModel.response_time).label('duration_ms'),
-                        func.max(AltModel.execution_type).label('execution_type')
+                        func.max(AltModel.execution_type).label('execution_type'),
+                        func.max(AltModel.schedule_id).label('schedule_id')
                     ).join(UserDB, AltModel.user_id == UserDB.id).filter(
                         UserDB.company_id == company_id,
                         AltModel.batch_id != None,
@@ -488,9 +508,37 @@ class HistoryService:
         
         skip = (page - 1) * limit
         results = query.order_by(func.min(ModelClass.created_at).desc()).offset(skip).limit(limit).all()
+
+        dast_by_sched = {}
+        sched_ids = [r.schedule_id for r in results if getattr(r, "schedule_id", None)]
+        if sched_ids:
+            try:
+                from app.models.dast_models import DastScanModel
+                dast_rows = (
+                    db.query(DastScanModel)
+                    .filter(DastScanModel.schedule_id.in_(sched_ids))
+                    .order_by(DastScanModel.id.desc())
+                    .all()
+                )
+                for ds in dast_rows:
+                    if ds.schedule_id not in dast_by_sched:
+                        dast_by_sched[ds.schedule_id] = {
+                            "id": ds.id,
+                            "mode": ds.mode,
+                            "status": ds.status,
+                            "high_count": ds.high_count or 0,
+                            "medium_count": ds.medium_count or 0,
+                            "low_count": ds.low_count or 0,
+                            "info_count": ds.info_count or 0,
+                            "total_alerts": ds.total_alerts or 0,
+                            "scan_metrics": getattr(ds, "scan_metrics", None) or {},
+                        }
+            except Exception:
+                pass
         
         batches = []
         for r in results:
+            r_sched_id = getattr(r, "schedule_id", None)
             batches.append({
                 "id": r.batch_id,
                 "started_at": r.started_at,
@@ -498,7 +546,9 @@ class HistoryService:
                 "success_requests": r.success_requests or 0,
                 "failed_requests": r.failed_requests or 0,
                 "duration_ms": r.duration_ms or 0,
-                "execution_type": r.execution_type or (execution_type or 'api')
+                "execution_type": r.execution_type or (execution_type or 'api'),
+                "schedule_id": r_sched_id,
+                "dast_scan": dast_by_sched.get(r_sched_id),
             })
             
         return {

@@ -29,6 +29,8 @@ class ScheduleModel(Base):
     capture_screenshot = Column(Boolean, default=False) # Whether to capture E2E per-step screenshots
     visible_execution = Column(Boolean, default=False) # Run Playwright locally with visible UI (headless=False)
     is_manual = Column(Boolean, default=False)
+    dast_enabled = Column(Boolean, default=False)
+    dast_mode = Column(String(20), default="passive", nullable=True)
     
     # Performance testing parameters
     virtual_users = Column(Integer, nullable=True)

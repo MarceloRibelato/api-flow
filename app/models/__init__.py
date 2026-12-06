@@ -22,6 +22,7 @@ from app.models.audit_models import AuditLogDB
 from app.models.hitl_models import HitlSessionDB
 from app.models.agent_models import AgentSettingsDB, AgentMemoryDB
 from app.models.front_recording_models import FrontRecordingDB
+from app.models.dast_models import DastScanModel
 
 __all__ = [
     "UserDB",
@@ -48,4 +49,5 @@ __all__ = [
     "AgentSettingsDB",
     "AgentMemoryDB",
     "FrontRecordingDB",
+    "DastScanModel",
 ]

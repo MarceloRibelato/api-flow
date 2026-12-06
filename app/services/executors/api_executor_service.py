@@ -27,6 +27,7 @@ from app.services.assertion_engine import evaluate_all_assertions
 from app.services.extraction_engine import process_extractions
 from app.services.url_utils import (
     sanitize_url_for_docker as _sanitize_url,
+    rewrite_loopback_for_proxy,
     is_blocked_domain as _is_blocked_domain,
     ensure_absolute_url,
     ensure_protocol,
@@ -79,6 +80,17 @@ class ApiExecutorService:
         flow_success_count = 0
         flow_fail_count = 0
         e2e_executor = None
+
+        dast_proxy_url = None
+        if schedule_id and flow_type != 'mobile':
+            try:
+                from app.services.dast_service import DastService
+                dast_opts = DastService.get_dast_options(schedule_id, db=db)
+                if dast_opts.get("enabled") and DastService.check_health().get("available"):
+                    dast_proxy_url = getattr(settings, "ZAP_PROXY_URL", "http://zap:8080")
+                    logger.info(f"🛡️ [DAST] Proxying API execution traffic via OWASP ZAP ({dast_proxy_url}) for schedule {schedule_id}")
+            except Exception as dast_init_err:
+                logger.warning(f"🛡️ [DAST] Could not initialize ZAP proxy check in ApiExecutorService: {dast_init_err}")
 
         try:
             # 1. Load full flow data with cards (Robust field access)
@@ -173,6 +185,9 @@ class ApiExecutorService:
                     current_path_vars = copy.deepcopy(base_variables_dict)
                     flow_session = requests.Session()
                     flow_session.trust_env = False
+                    if dast_proxy_url:
+                        flow_session.proxies = {"http": dast_proxy_url, "https": dast_proxy_url}
+                        flow_session.verify = False
                     try:
                         from requests.adapters import HTTPAdapter
                         http_adapter = HTTPAdapter(pool_connections=50, pool_maxsize=50)
@@ -444,6 +459,8 @@ class ApiExecutorService:
                                             
                                             # ✅ RE-ENABLED: Normalize URL for Docker internal networking
                                             url = ApiExecutorService.sanitize_url_for_docker(url)
+                                            if dast_proxy_url:
+                                                url = rewrite_loopback_for_proxy(url, dast_proxy_url)
 
                                             if ApiExecutorService.is_blocked_domain(url):
                                                 logger.warning(f"      ⛔ Skipping Blocked/Ad Domain: {url}")
@@ -532,7 +549,7 @@ class ApiExecutorService:
 
                                             cached_run = None
                                             
-                                            if cache_ttl_minutes > 0:
+                                            if cache_ttl_minutes > 0 and not dast_proxy_url:
                                                 from app.models.api_test_history_models import ApiExecutionHistory
                                                 from sqlalchemy import desc, func
                                                 from datetime import timedelta
@@ -572,6 +589,11 @@ class ApiExecutorService:
                                                         verify_ssl = step_data.get('verifySSL', step_data.get('verify_ssl', True))
                                                         if isinstance(verify_ssl, str):
                                                             verify_ssl = verify_ssl.lower() not in ('false', '0', 'no')
+                                                        if dast_proxy_url:
+                                                            verify_ssl = False
+                                                            from app.services.dast_service import DastService
+                                                            DastService.record_target_origin(schedule_id, url)
+                                                            DastService.record_auth_headers(schedule_id, url, headers)
 
                                                         loop = asyncio.get_event_loop()
                                                         import functools

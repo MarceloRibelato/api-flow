@@ -21,6 +21,169 @@ class PDFService:
         return ascii_approx.encode('latin-1', 'replace').decode('latin-1')
 
     @staticmethod
+    def _append_dast_section(pdf: FPDF, db: Session, schedule_id: int):
+        """Appends a dedicated OWASP ZAP DAST security report page when a scan exists for schedule_id."""
+        if not pdf or not db or not schedule_id:
+            return
+        try:
+            from sqlalchemy import desc
+            from app.models.dast_models import DastScanModel
+
+            scan = (
+                db.query(DastScanModel)
+                .filter(DastScanModel.schedule_id == schedule_id)
+                .order_by(desc(DastScanModel.id))
+                .first()
+            )
+            if not scan:
+                return
+
+            pdf.add_page()
+            pdf.set_fill_color(15, 23, 42)
+            pdf.rect(10, 12, 190, 14, 'F')
+            pdf.set_xy(14, 15)
+            pdf.set_font('Arial', 'B', 12)
+            pdf.set_text_color(255, 255, 255)
+            pdf.cell(0, 8, PDFService._s('Relatorio de Seguranca DAST (OWASP ZAP)'), ln=True)
+
+            pdf.ln(6)
+            pdf.set_font('Arial', '', 9)
+            pdf.set_text_color(71, 85, 105)
+            mode_label = 'Ativo (Ataques)' if scan.mode == 'active' else 'Passivo (Seguro)'
+            pdf.cell(
+                0,
+                5,
+                PDFService._s(
+                    f"Modo: {mode_label}   |   Status: {scan.status}   |   Total de Achados: {scan.total_alerts or 0}"
+                ),
+                ln=True,
+            )
+
+            metrics = getattr(scan, 'scan_metrics', None)
+            if isinstance(metrics, dict) and metrics:
+                telemetry_parts = [
+                    f"Passivo: {int(metrics.get('passive_alerts_count') or 0)}",
+                    f"Ativo: {int(metrics.get('active_alerts_count') or 0)}",
+                ]
+                if scan.mode == 'active' and metrics.get('active_progress') is not None:
+                    telemetry_parts.append(f"Scan Ativo: {metrics.get('active_progress')}%")
+                if int(metrics.get('spider_urls_found') or 0) > 0:
+                    telemetry_parts.append(f"Spider: {int(metrics.get('spider_urls_found'))} URLs")
+                if metrics.get('auth_injected'):
+                    telemetry_parts.append('Sessao autenticada')
+                if metrics.get('session_cleared'):
+                    telemetry_parts.append('Sessao isolada')
+                if metrics.get('duration_seconds') is not None:
+                    telemetry_parts.append(f"Duracao: {metrics.get('duration_seconds')}s")
+                pdf.multi_cell(0, 5, PDFService._s('   |   '.join(telemetry_parts)))
+
+            targets = scan.target_urls if isinstance(scan.target_urls, list) else []
+            if targets:
+                pdf.multi_cell(0, 5, PDFService._s(f"Alvos analisados: {', '.join(str(t) for t in targets)}"))
+
+            pdf.ln(3)
+            kpis = [
+                ('ALTO', scan.high_count or 0, (220, 38, 38)),
+                ('MEDIO', scan.medium_count or 0, (217, 119, 6)),
+                ('BAIXO', scan.low_count or 0, (37, 99, 235)),
+                ('INFO', scan.info_count or 0, (100, 116, 139)),
+            ]
+            kpi_y = pdf.get_y()
+            box_w = 44
+            for idx, (lbl, val, rgb) in enumerate(kpis):
+                x = 10 + idx * (box_w + 4.5)
+                pdf.set_draw_color(*rgb)
+                pdf.set_fill_color(248, 250, 252)
+                pdf.rect(x, kpi_y, box_w, 16, 'FD')
+                pdf.set_xy(x + 3, kpi_y + 2)
+                pdf.set_font('Arial', 'B', 7)
+                pdf.set_text_color(*rgb)
+                pdf.cell(box_w - 6, 4, PDFService._s(lbl), ln=True)
+                pdf.set_x(x + 3)
+                pdf.set_font('Arial', 'B', 12)
+                pdf.cell(box_w - 6, 7, str(val), ln=True)
+
+            pdf.set_xy(10, kpi_y + 21)
+
+            if scan.status in ('unavailable', 'failed'):
+                pdf.set_fill_color(254, 242, 242)
+                pdf.set_draw_color(239, 68, 68)
+                err_txt = scan.error_message or (
+                    'OWASP ZAP indisponivel durante a execucao.'
+                    if scan.status == 'unavailable'
+                    else 'Falha ao executar scan DAST.'
+                )
+                pdf.set_font('Arial', 'B', 9)
+                pdf.set_text_color(185, 28, 28)
+                pdf.multi_cell(190, 7, PDFService._s(err_txt[:180]), border=1, fill=True)
+                pdf.set_text_color(0, 0, 0)
+                return
+
+            alerts = scan.alerts if isinstance(scan.alerts, list) else []
+            if not alerts:
+                pdf.set_fill_color(236, 253, 245)
+                pdf.set_draw_color(16, 185, 129)
+                pdf.set_font('Arial', 'B', 9)
+                pdf.set_text_color(5, 150, 105)
+                pdf.cell(190, 10, PDFService._s('Nenhuma vulnerabilidade encontrada pelo OWASP ZAP.'), border=1, fill=True, ln=True)
+                pdf.set_text_color(0, 0, 0)
+                return
+
+            def _draw_dast_table_header():
+                pdf.set_fill_color(30, 41, 59)
+                pdf.set_text_color(255, 255, 255)
+                pdf.set_font('Arial', 'B', 8)
+                pdf.cell(22, 7, PDFService._s('Risco'), border=1, fill=True)
+                pdf.cell(52, 7, PDFService._s('Vulnerabilidade'), border=1, fill=True)
+                pdf.cell(34, 7, PDFService._s('OWASP / CWE'), border=1, fill=True)
+                pdf.cell(44, 7, PDFService._s('URL'), border=1, fill=True)
+                pdf.cell(38, 7, PDFService._s('Remediacao'), border=1, fill=True, ln=True)
+                pdf.set_text_color(0, 0, 0)
+
+            _draw_dast_table_header()
+
+            for a in alerts:
+                if not isinstance(a, dict):
+                    continue
+                if pdf.get_y() > 255:
+                    pdf.add_page()
+                    _draw_dast_table_header()
+
+                risk = str(a.get('risk') or 'Informational')
+                src = a.get('source')
+                src_prefix = '[Ativo] ' if src == 'active' else ('[Passivo] ' if src == 'passive' else '')
+                vuln = PDFService._s(f"{src_prefix}{a.get('alert') or 'Security Finding'}"[:40])
+                cwe_part = f"CWE-{a.get('cweid')}" if a.get('cweid') else ''
+                owasp_str = PDFService._s((f"{a.get('owasp') or ''} {cwe_part}").strip()[:28])
+                url_str = PDFService._s((a.get('url') or '')[:36])
+                sol_str = PDFService._s((a.get('solution') or a.get('description') or '-')[:32])
+
+                r_low = risk.lower()
+                if r_low == 'high':
+                    r_color = (220, 38, 38)
+                elif r_low == 'medium':
+                    r_color = (217, 119, 6)
+                elif r_low == 'low':
+                    r_color = (37, 99, 235)
+                else:
+                    r_color = (100, 116, 139)
+
+                pdf.set_font('Arial', 'B', 7)
+                pdf.set_text_color(*r_color)
+                pdf.cell(22, 6, PDFService._s(risk), border=1)
+                pdf.set_font('Arial', '', 7)
+                pdf.set_text_color(30, 41, 59)
+                pdf.cell(52, 6, vuln, border=1)
+                pdf.cell(34, 6, owasp_str or '-', border=1)
+                pdf.cell(44, 6, url_str or '-', border=1)
+                pdf.cell(38, 6, sol_str or '-', border=1, ln=True)
+
+            pdf.set_text_color(0, 0, 0)
+        except Exception as err:
+            import logging
+            logging.getLogger(__name__).warning(f"Failed appending DAST section to PDF: {err}")
+
+    @staticmethod
     def _draw_flow_tree_diagram(pdf: FPDF, db: Session, history: list, schedule=None, flow_tree_image: str = None):
         """
         Draws the visual Flow Tree diagram into the FPDF document.
@@ -546,7 +709,9 @@ class PDFService:
                      print_section("Erro:", item.error_message)
                 
                 pdf.ln(4)
-                
+
+        PDFService._append_dast_section(pdf, db, schedule_id)
+
         result = pdf.output(dest='S')
         if isinstance(result, str):
             return result.encode('latin-1', 'replace')
@@ -985,11 +1150,7 @@ class PDFService:
 
             pdf.ln(3)
 
-
-
-
-
-
+        PDFService._append_dast_section(pdf, db, schedule_id)
 
         # =====================================================================
         # OUTPUT

@@ -183,6 +183,8 @@ def execute_job_logic(schedule_id: int, failed_item_ids: list = None):
     fail_count = 0
     schedule = None
     session = None
+    dast_session_active = False
+    dast_session_cleared = False
     try:
         schedule = db.query(ScheduleModel).filter(ScheduleModel.id == schedule_id).first()
         if not schedule:
@@ -256,6 +258,20 @@ def execute_job_logic(schedule_id: int, failed_item_ids: list = None):
         session.trust_env = False
 
         # --- EXECUTION LOGIC ---
+        try:
+            from app.services.dast_service import DastService
+            _dast_opts_start = DastService.get_dast_options(schedule_id, db=db, schedule=schedule)
+            if _dast_opts_start.get("enabled"):
+                DastService.store_dast_options(
+                    schedule_id,
+                    enabled=True,
+                    mode=_dast_opts_start.get("mode", "passive"),
+                )
+                dast_session_active = True
+                dast_session_cleared = DastService.prepare_session(schedule_id)
+        except Exception as _dast_prep_err:
+            logger.warning(f"🛡️ [DAST] Session prepare warning for schedule {schedule_id}: {_dast_prep_err}")
+
         mobile_parallel_mode = 'distribute'
         mobile_device_ids = None
         if getattr(schedule, 'flow_type', None) == 'mobile':
@@ -503,6 +519,25 @@ def execute_job_logic(schedule_id: int, failed_item_ids: list = None):
                 schedule.last_run_status = 'failure' if fail_count > 0 else 'success'
             db.commit()
 
+        # Finalize OWASP ZAP DAST scan if enabled for this schedule (unless cancelled)
+        try:
+            from app.services.dast_service import DastService
+            dast_opts = DastService.get_dast_options(schedule_id, db=db, schedule=schedule)
+            if dast_opts.get("enabled") and schedule.last_run_status != 'cancelled':
+                targets = DastService.get_target_origins(schedule_id)
+                if not targets and getattr(schedule, 'environment', None) and getattr(schedule.environment, 'base_url', None):
+                    targets = [schedule.environment.base_url]
+                DastService.finalize_scan(
+                    db=db,
+                    schedule=schedule,
+                    mode=dast_opts.get("mode", "passive"),
+                    target_urls=targets,
+                    user_id=schedule.user_id or 1,
+                    session_cleared=dast_session_cleared,
+                )
+        except Exception as dast_err:
+            logger.error(f"🛡️ [DAST] Error finalizing DAST scan for schedule {schedule_id}: {dast_err}")
+
         # Mark one-time schedule as actually completed (or cancelled)
         if not schedule.cron_expression:
             is_cancelled_flag = False
@@ -544,6 +579,13 @@ def execute_job_logic(schedule_id: int, failed_item_ids: list = None):
                 db.rollback()
 
     finally:
+        if dast_session_active:
+            try:
+                from app.services.dast_service import DastService
+                DastService.release_session(schedule_id)
+            except Exception:
+                pass
+
         # Close the session to free resources
         if session:
             try:

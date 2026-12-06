@@ -25,9 +25,53 @@ INTERNAL_PROTECTED_HOSTS = {
     "flow-pgbouncer",
     "license-manager",
     "flow-license-manager",
+    "zap",
+    "flow-zap",
     "169.254.169.254",
     "metadata.google.internal",
 }
+
+# Third-party CDN / font / analytics / widget hosts that must never be spider/active-scanned by DAST
+DAST_EXCLUDED_THIRD_PARTY_DOMAINS = (
+    "fonts.googleapis.com",
+    "fonts.gstatic.com",
+    "googleapis.com",
+    "gstatic.com",
+    "googleusercontent.com",
+    "googletagmanager.com",
+    "google-analytics.com",
+    "doubleclick.net",
+    "recaptcha.net",
+    "cdnjs.cloudflare.com",
+    "unpkg.com",
+    "jsdelivr.net",
+    "fontawesome.com",
+    "bootstrapcdn.com",
+    "cloudflareinsights.com",
+    "hotjar.com",
+    "clarity.ms",
+    "sentry.io",
+    "sentry-cdn.com",
+    "intercom.io",
+    "intercomcdn.com",
+    "segment.io",
+    "segment.com",
+    "mixpanel.com",
+    "amplitude.com",
+    "fullstory.com",
+    "datadoghq.com",
+    "newrelic.com",
+    "nr-data.net",
+    "heap.io",
+    "pendo.io",
+    "tawk.to",
+    "crisp.chat",
+    "zendesk.com",
+    "facebook.net",
+    "facebook.com",
+    "linkedin.com",
+    "picsum.photos",
+)
 
 
 def sanitize_url_for_docker(url: str) -> str:
@@ -82,6 +126,23 @@ def is_blocked_domain(url: str) -> bool:
     return any(domain in url for domain in BLOCKED_DOMAINS)
 
 
+def is_dast_excluded_third_party(url: str) -> bool:
+    """Checks whether URL hostname matches a third-party CDN, font, analytics, or widget domain."""
+    if not url:
+        return False
+    try:
+        candidate = url if "://" in str(url) else f"http://{url}"
+        hostname = (urlparse(candidate).hostname or "").strip().lower()
+        if not hostname:
+            return False
+        return any(
+            hostname == dom or hostname.endswith(f".{dom}")
+            for dom in DAST_EXCLUDED_THIRD_PARTY_DOMAINS
+        )
+    except Exception:
+        return False
+
+
 def ensure_absolute_url(url: str, base_url: str = None) -> str:
     """
     Ensures the URL is absolute. If it starts with '/', prepends the API base URL.
@@ -100,4 +161,30 @@ def ensure_protocol(url: str) -> str:
     """Ensures URL has a protocol prefix."""
     if url and not url.startswith(('http://', 'https://')):
         return f"http://{url}"
+    return url
+
+
+def rewrite_loopback_for_proxy(url: str, proxy_url: str = None) -> str:
+    """
+    When routing traffic through a remote/container HTTP proxy (e.g. http://zap:8080),
+    replace loopback hosts pointing to the backend (:8000) with 'backend:8000'
+    so the proxy container reaches the backend service instead of its own loopback.
+    """
+    if not url or not proxy_url:
+        return url
+    try:
+        proxy_parsed = urlparse(proxy_url if "://" in str(proxy_url) else f"http://{proxy_url}")
+        proxy_host = (proxy_parsed.hostname or "").strip().lower()
+        if not proxy_host or proxy_host in {"localhost", "127.0.0.1", "::1"}:
+            return url
+
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").strip().lower()
+        if host in {"localhost", "127.0.0.1"} and parsed.port == 8000:
+            new_url = parsed._replace(netloc="backend:8000").geturl()
+            if new_url != url:
+                logger.info(f"      🔧 Rewrote loopback backend URL for proxy: {url} -> {new_url}")
+            return new_url
+    except Exception:
+        pass
     return url

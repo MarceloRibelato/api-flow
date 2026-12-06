@@ -47,6 +47,9 @@ class ExecutionRequestCICD(BaseModel):
     
     # Data-driven parameter
     dataset: Optional[list] = None
+    # DAST Security parameters
+    dast_enabled: Optional[bool] = False
+    dast_mode: Optional[str] = 'passive'
 
 # --- Token Management ---
 @router.get("/tokens", response_model=List[TokenRead])
@@ -246,6 +249,10 @@ def execute_cicd(
     if not exec_name.startswith("[PIPELINE]") and not exec_name.startswith("CI/CD"):
         exec_name = f"[PIPELINE] {exec_name}"
     
+    eff_flow_type = req.flow_type or 'api'
+    eff_dast_enabled = bool(req.dast_enabled) and (eff_flow_type not in ('mobile', 'performance'))
+    eff_dast_mode = 'active' if str(req.dast_mode or '').lower() == 'active' else 'passive'
+
     new_schedule = ScheduleModel(
         name=exec_name,
         type=target_type,
@@ -257,7 +264,9 @@ def execute_cicd(
         company_id=current_user.company_id,
         user_id=current_user.id,
         is_manual=True,
-        flow_type=req.flow_type or 'api',
+        flow_type=eff_flow_type,
+        dast_enabled=eff_dast_enabled,
+        dast_mode=eff_dast_mode,
         virtual_users=req.virtual_users if req.flow_type == 'performance' else None,
         duration_seconds=req.duration_seconds if req.flow_type == 'performance' else None,
         ramp_up_seconds=req.ramp_up_seconds if req.flow_type == 'performance' else None,
@@ -266,6 +275,14 @@ def execute_cicd(
     db.add(new_schedule)
     db.commit()
     db.refresh(new_schedule)
+
+    if eff_dast_enabled:
+        from app.services.dast_service import DastService
+        DastService.store_dast_options(
+            new_schedule.id,
+            enabled=True,
+            mode=eff_dast_mode,
+        )
 
     AuditService.log_action(
         db=db,
@@ -282,7 +299,9 @@ def execute_cicd(
             "flow_type": req.flow_type,
             "schedule_id": new_schedule.id,
             "product_id": product.id,
-            "project_id": product.id
+            "project_id": product.id,
+            "dast_enabled": eff_dast_enabled,
+            "dast_mode": eff_dast_mode
         }
     )
 
@@ -348,14 +367,30 @@ def job_status(job_id: str, db: Session = Depends(get_db), current_user: UserDB 
                 if results:
                     break
     
-    # Se o agendamento pontual ainda está ativo ou rodando no worker, não encerrar prematuramente
-    if not job.cron_expression and job.status == 'running':
+    from app.services.dast_service import DastService
+    from app.models.dast_models import DastScanModel
+
+    live_dast = DastService.get_live_status(numeric_job_id) if (job.status or '').lower() != 'cancelled' else None
+
+    # Se o agendamento pontual ainda está rodando no worker ou aguardando DAST, não encerrar prematuramente
+    if (not job.cron_expression and job.status == 'running') or (live_dast and live_dast.get("phase")):
         return {
             "job_id": numeric_job_id,
             "status": "running",
             "completed_requests": len(results),
-            "message": "Execução em andamento..."
+            "message": "Execução DAST em andamento..." if (live_dast and live_dast.get("phase")) else "Execução em andamento...",
+            "dast_enabled": bool(getattr(job, "dast_enabled", False)),
+            "dast_mode": getattr(job, "dast_mode", "passive") or "passive",
+            "dast_live_status": live_dast,
         }
+
+    dast_row = (
+        db.query(DastScanModel)
+        .filter(DastScanModel.schedule_id == numeric_job_id)
+        .order_by(DastScanModel.id.desc())
+        .first()
+    )
+    dast_summary = DastService.serialize_scan_summary(dast_row)
 
     if not results:
         if job.status in ('completed', 'failure'):
@@ -367,12 +402,17 @@ def job_status(job_id: str, db: Session = Depends(get_db), current_user: UserDB 
                 "total_requests": 0,
                 "failed_count": 1 if is_fail else 0,
                 "started_at": job.last_run or job.run_at,
-                "finished_at": job.last_run or datetime.now()
+                "finished_at": job.last_run or datetime.now(),
+                "dast_enabled": bool(getattr(job, "dast_enabled", False)),
+                "dast_mode": getattr(job, "dast_mode", "passive") or "passive",
+                "dast_scan": dast_summary,
             }
         return {
             "job_id": numeric_job_id, 
             "status": "pending",
-            "message": "Execução em fila ou processando..."
+            "message": "Execução em fila ou processando...",
+            "dast_enabled": bool(getattr(job, "dast_enabled", False)),
+            "dast_mode": getattr(job, "dast_mode", "passive") or "passive",
         }
     
     # Agrupa pelo retry_count mais recente da execução (inclui todos os paths e features da suíte)
@@ -390,5 +430,8 @@ def job_status(job_id: str, db: Session = Depends(get_db), current_user: UserDB 
         "total_requests": len(latest_results),
         "failed_count": len(failed_requests),
         "started_at": latest_results[-1].created_at if latest_results else job.run_at,
-        "finished_at": latest_results[0].created_at if latest_results else None
+        "finished_at": latest_results[0].created_at if latest_results else None,
+        "dast_enabled": bool(getattr(job, "dast_enabled", False)),
+        "dast_mode": getattr(job, "dast_mode", "passive") or "passive",
+        "dast_scan": dast_summary,
     }

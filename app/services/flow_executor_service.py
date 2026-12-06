@@ -37,6 +37,7 @@ from app.services.assertion_engine import evaluate_all_assertions
 from app.services.extraction_engine import process_extractions
 from app.services.url_utils import (
     sanitize_url_for_docker as _sanitize_url,
+    rewrite_loopback_for_proxy,
     is_blocked_domain as _is_blocked_domain,
     ensure_absolute_url,
     ensure_protocol,
@@ -128,6 +129,17 @@ class FlowExecutorService:
                     global_retry_test = schedule.ramp_up_seconds
                 if not flow_meta.get('flow_type'):
                     eff_ft = getattr(schedule, 'flow_type', None) or eff_ft
+
+        dast_proxy_url = None
+        if schedule_id and eff_ft != 'mobile':
+            try:
+                from app.services.dast_service import DastService
+                dast_opts = DastService.get_dast_options(schedule_id, db=db)
+                if dast_opts.get("enabled") and DastService.check_health().get("available"):
+                    dast_proxy_url = getattr(settings, "ZAP_PROXY_URL", "http://zap:8080")
+                    logger.info(f"🛡️ [DAST] Proxying execution traffic via OWASP ZAP ({dast_proxy_url}) for schedule {schedule_id}")
+            except Exception as dast_init_err:
+                logger.warning(f"🛡️ [DAST] Could not initialize ZAP proxy check: {dast_init_err}")
 
         from app.models.api_test_history_models import ApiExecutionHistory, WebExecutionHistory, MobileExecutionHistory
         if eff_ft == 'mobile':
@@ -477,6 +489,9 @@ class FlowExecutorService:
                     current_path_vars = copy.deepcopy(base_variables_dict)
                     flow_session = requests.Session()
                     flow_session.trust_env = False
+                    if dast_proxy_url:
+                        flow_session.proxies = {"http": dast_proxy_url, "https": dast_proxy_url}
+                        flow_session.verify = False
                     try:
                         from requests.adapters import HTTPAdapter
                         http_adapter = HTTPAdapter(pool_connections=50, pool_maxsize=50)
@@ -528,7 +543,7 @@ class FlowExecutorService:
                                 )
                             else:
                                 from app.services.playwright_executor_service import PlaywrightExecutorService
-                                e2e_executor = PlaywrightExecutorService(headless=not visible_execution)
+                                e2e_executor = PlaywrightExecutorService(headless=not visible_execution, proxy_url=dast_proxy_url)
                                 e2e_executor.schedule_id = schedule_id
                                 e2e_executor.project_id = product_id
                                 await e2e_executor.start(video_dir=video_dir if capture_video else None, storage_state=cached_state.get("storage_state"))
@@ -610,7 +625,7 @@ class FlowExecutorService:
                                 )
                             else:
                                 from app.services.playwright_executor_service import PlaywrightExecutorService
-                                e2e_executor = PlaywrightExecutorService(headless=not visible_execution)
+                                e2e_executor = PlaywrightExecutorService(headless=not visible_execution, proxy_url=dast_proxy_url)
                                 e2e_executor.schedule_id = schedule_id
                                 e2e_executor.project_id = product_id
                                 await e2e_executor.start(video_dir=video_dir if capture_video else None)
@@ -1068,7 +1083,7 @@ class FlowExecutorService:
                                                     )
                                                 else:
                                                     from app.services.playwright_executor_service import PlaywrightExecutorService
-                                                    e2e_executor = PlaywrightExecutorService(headless=not visible_execution)
+                                                    e2e_executor = PlaywrightExecutorService(headless=not visible_execution, proxy_url=dast_proxy_url)
                                                     await e2e_executor.start(video_dir=video_dir if capture_video else None)
                                             # Resolve variables in E2E step data
                                             step_data_str = json.dumps(step_data)
@@ -1123,7 +1138,7 @@ class FlowExecutorService:
                                             try:
                                                 if not e2e_executor:
                                                     from app.services.playwright_executor_service import PlaywrightExecutorService
-                                                    e2e_executor = PlaywrightExecutorService(headless=not visible_execution)
+                                                    e2e_executor = PlaywrightExecutorService(headless=not visible_execution, proxy_url=dast_proxy_url)
                                                     await e2e_executor.start()
                                                 resp = await e2e_executor.execute_step(step_data, capture_screenshot=capture_screenshot, db=db, user_id=user_id)
                                                 resp_status = resp['status']
@@ -1153,6 +1168,8 @@ class FlowExecutorService:
                                             
                                             # ✅ RE-ENABLED: Normalize URL for Docker internal networking
                                             url = FlowExecutorService.sanitize_url_for_docker(url)
+                                            if dast_proxy_url:
+                                                url = rewrite_loopback_for_proxy(url, dast_proxy_url)
 
                                             if FlowExecutorService.is_blocked_domain(url):
                                                 logger.warning(f"      ⛔ Skipping Blocked/Ad Domain: {url}")
@@ -1241,7 +1258,7 @@ class FlowExecutorService:
 
                                             cached_run = None
                                             
-                                            if cache_ttl_minutes > 0:
+                                            if cache_ttl_minutes > 0 and not dast_proxy_url:
                                                 from app.models.api_test_history_models import ApiExecutionHistory
                                                 from sqlalchemy import desc, func
                                                 from datetime import timedelta
@@ -1281,6 +1298,11 @@ class FlowExecutorService:
                                                         verify_ssl = step_data.get('verifySSL', step_data.get('verify_ssl', True))
                                                         if isinstance(verify_ssl, str):
                                                             verify_ssl = verify_ssl.lower() not in ('false', '0', 'no')
+                                                        if dast_proxy_url:
+                                                            verify_ssl = False
+                                                            from app.services.dast_service import DastService
+                                                            DastService.record_target_origin(schedule_id, url)
+                                                            DastService.record_auth_headers(schedule_id, url, headers)
 
                                                         loop = asyncio.get_event_loop()
                                                         import functools
@@ -1540,6 +1562,13 @@ class FlowExecutorService:
                                 if capture_video:
                                     await e2e_executor.stop_screen_recording()
                             else:
+                                if dast_proxy_url and hasattr(e2e_executor, 'get_visited_origins'):
+                                    from app.services.dast_service import DastService
+                                    for origin in e2e_executor.get_visited_origins():
+                                        DastService.record_target_origin(schedule_id, origin)
+                                    if hasattr(e2e_executor, 'get_auth_headers'):
+                                        for auth_origin, auth_hdrs in e2e_executor.get_auth_headers().items():
+                                            DastService.record_auth_headers(schedule_id, auth_origin, auth_hdrs)
                                 await e2e_executor.stop(trace_path=trace_path)
                             
                             # Pequeno delay adicional para garantir que o SO finalizou a gravação do arquivo (Playwright rename/flush)

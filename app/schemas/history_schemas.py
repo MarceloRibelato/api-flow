@@ -108,6 +108,7 @@ class ExecutionHistoryResponse(ExecutionHistoryBase):
 class ExecutionHistorySummary(BaseModel):
     id: int
     execution_id: str
+    schedule_id: Optional[int] = None
     batch_id: Optional[str] = None  # Used by frontend to group executions
     feature_name: Optional[str] = None # Added feature_name
     method: Optional[str] = "GET"

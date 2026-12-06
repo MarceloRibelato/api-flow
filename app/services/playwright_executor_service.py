@@ -56,8 +56,14 @@ _IGNORED_DOMAINS = (
     'recaptcha', 'gstatic.com/recaptcha',
 )
 
+_DAST_PROXY_BYPASS = (
+    "*.googleapis.com,*.gstatic.com,*.google-analytics.com,*.googletagmanager.com,"
+    "*.doubleclick.net,*.fontawesome.com,*.cdnjs.cloudflare.com,*.unpkg.com,"
+    "*.jsdelivr.net,*.hotjar.com,*.clarity.ms,*.sentry.io,*.intercom.io"
+)
+
 class PlaywrightExecutorService:
-    def __init__(self, headless: bool = True):
+    def __init__(self, headless: bool = True, proxy_url: str = None):
         import os
         import sys
         
@@ -76,6 +82,9 @@ class PlaywrightExecutorService:
         self._console_errors = []      # console.error messages
         self._headless = headless
         self._last_dialog_message = None
+        self._proxy_url = proxy_url
+        self._visited_origins = set()
+        self._auth_headers_by_origin = {}
 
     async def start(self, video_dir: str = None, storage_state: dict = None):
         """Starts the playwright engine and browser instance."""
@@ -83,23 +92,31 @@ class PlaywrightExecutorService:
             self._playwright = await async_playwright().start()
         
         if not self._browser:
-            self._browser = await self._playwright.chromium.launch(
-                headless=self._headless,
-                args=[
-                    "--disable-dev-shm-usage", 
-                    "--no-sandbox", 
-                    "--disable-gpu", 
-                    "--disable-infobars",
-                    "--disable-setuid-sandbox",
-                    "--disable-web-security",
-                    "--allow-running-insecure-content",
-                    "--disable-features=site-per-process,IsolateOrigins",
-                    "--disable-background-timer-throttling",
-                    "--disable-backgrounding-occluded-windows",
-                    "--disable-renderer-backgrounding",
-                    "--disable-ipc-flooding-protection"
-                ]
-            )
+            launch_args = [
+                "--disable-dev-shm-usage", 
+                "--no-sandbox", 
+                "--disable-gpu", 
+                "--disable-infobars",
+                "--disable-setuid-sandbox",
+                "--disable-web-security",
+                "--allow-running-insecure-content",
+                "--disable-features=site-per-process,IsolateOrigins",
+                "--disable-background-timer-throttling",
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
+                "--disable-ipc-flooding-protection"
+            ]
+            launch_kwargs = {
+                "headless": self._headless,
+                "args": launch_args,
+            }
+            if self._proxy_url:
+                launch_args.append("--ignore-certificate-errors")
+                launch_kwargs["proxy"] = {
+                    "server": self._proxy_url,
+                    "bypass": _DAST_PROXY_BYPASS,
+                }
+            self._browser = await self._playwright.chromium.launch(**launch_kwargs)
             logger.info("Playwright Browser launched (Sync/Headless/Optimized)")
         
         if not self._context:
@@ -119,6 +136,14 @@ class PlaywrightExecutorService:
                 
             if storage_state:
                 context_args["storage_state"] = storage_state
+
+            if self._proxy_url:
+                context_args["proxy"] = {
+                    "server": self._proxy_url,
+                    "bypass": _DAST_PROXY_BYPASS,
+                }
+                context_args["ignore_https_errors"] = True
+                logger.info(f"🛡️ [DAST] Routing Playwright browser traffic through OWASP ZAP proxy: {self._proxy_url}")
                 
             self._context = await self._browser.new_context(**context_args)
             await self._context.add_init_script(EPHEMERAL_MESSAGE_OBSERVER_SCRIPT)
@@ -173,6 +198,29 @@ class PlaywrightExecutorService:
     def _install_network_listeners(self):
         """Attach request/response/requestfailed listeners to capture API calls made by the tested app."""
         def on_request(request):
+            if self._proxy_url:
+                try:
+                    from urllib.parse import urlparse
+                    from app.services.url_utils import is_blocked_domain, is_dast_excluded_third_party, is_internal_protected_url
+                    req_url = request.url or ""
+                    parsed = urlparse(req_url)
+                    if parsed.scheme in ("http", "https") and parsed.netloc:
+                        path_lower = (parsed.path or "").lower()
+                        if not any(tok in path_lower for tok in ("logout", "signout", "sign-out", "log-out")):
+                            origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+                            if not is_internal_protected_url(origin) and not is_blocked_domain(origin) and not is_dast_excluded_third_party(origin):
+                                req_headers = getattr(request, "headers", None) or {}
+                                if isinstance(req_headers, dict):
+                                    auth_val = str(req_headers.get("authorization") or req_headers.get("Authorization") or "").strip()
+                                    cookie_val = str(req_headers.get("cookie") or req_headers.get("Cookie") or "").strip()
+                                    if auth_val or cookie_val:
+                                        entry = self._auth_headers_by_origin.setdefault(origin, {})
+                                        if auth_val:
+                                            entry["Authorization"] = auth_val
+                                        if cookie_val:
+                                            entry["Cookie"] = cookie_val
+                except Exception:
+                    pass
             if not self._should_capture(request.url):
                 return
             self._pending_requests[request] = {
@@ -181,6 +229,19 @@ class PlaywrightExecutorService:
             }
 
         def on_response(response):
+            try:
+                from urllib.parse import urlparse
+                from app.services.url_utils import is_blocked_domain, is_dast_excluded_third_party, is_internal_protected_url
+                req_obj = getattr(response, "request", None)
+                res_type = str(getattr(req_obj, "resource_type", "") or "").lower()
+                if res_type in ("document", "xhr", "fetch", ""):
+                    parsed = urlparse(response.url or "")
+                    if parsed.scheme in ("http", "https") and parsed.netloc:
+                        origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+                        if not is_internal_protected_url(origin) and not is_blocked_domain(origin) and not is_dast_excluded_third_party(origin):
+                            self._visited_origins.add(origin)
+            except Exception:
+                pass
             if not self._should_capture(response.url):
                 return
             pending = self._pending_requests.pop(response.request, None)
@@ -218,6 +279,14 @@ class PlaywrightExecutorService:
         self._page.on('response', on_response)
         self._page.on('requestfailed', on_request_failed)
         logger.info("🕸️  Network capture listeners installed (request/response/requestfailed)")
+
+    def get_visited_origins(self):
+        """Return unique HTTP(S) origins visited during execution for scoped DAST scanning."""
+        return sorted(self._visited_origins)
+
+    def get_auth_headers(self):
+        """Return captured Cookie/Authorization headers per origin for authenticated DAST scanning."""
+        return {origin: dict(hdrs) for origin, hdrs in self._auth_headers_by_origin.items()}
 
     def pop_captured_requests(self):
         """Return and clear the accumulated network captures since last call."""
@@ -647,6 +716,10 @@ class PlaywrightExecutorService:
         # but respect user's lower configurations if explicitly set.
         if timeout < 1000:
             timeout = 1000
+
+        if self._proxy_url:
+            from app.services.dast_service import compute_effective_step_timeout
+            timeout = compute_effective_step_timeout(timeout, step_type, True)
         
         logger.info(f"Executing E2E step: {name} ({step_type}) [Timeout: {timeout}ms]")
         
@@ -697,8 +770,15 @@ class PlaywrightExecutorService:
                         except Exception as e:
                             logger.warning(f"      ⚠️ Could not sanitize URL for Docker: {e}")
 
-                        # Wait until load so subsequent steps don't fail immediately because the page hasn't loaded
-                        await self._page.goto(url, timeout=timeout, wait_until='load')
+                        # Wait until load (or domcontentloaded + brief load grace when ZAP MITM proxy is active)
+                        if self._proxy_url:
+                            await self._page.goto(url, timeout=timeout, wait_until='domcontentloaded')
+                            try:
+                                await self._page.wait_for_load_state('load', timeout=5000)
+                            except Exception:
+                                logger.debug(f"🛡️ [DAST] Proceeding after domcontentloaded for {url} (load event still pending)")
+                        else:
+                            await self._page.goto(url, timeout=timeout, wait_until='load')
                         step_result["text"] = f"Navigated to {url}"
                     else:
                         raise ValueError("URL is missing for browser step")

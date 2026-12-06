@@ -32,6 +32,8 @@ class ExecutionRequest(BaseModel):
     dataset: Optional[List[Dict[str, Any]]] = None
     mobile_parallel_mode: Optional[str] = 'distribute' # 'distribute' | 'replicate'
     mobile_device_ids: Optional[List[int]] = None
+    dast_enabled: Optional[bool] = False
+    dast_mode: Optional[str] = 'passive' # 'passive' | 'active'
 
 from app.auth import get_current_user
 from app.models.user_models import UserDB
@@ -64,6 +66,10 @@ def trigger_execution(
             raise HTTPException(status_code=400, detail="Invalid feature_id. Must be integer or 'all'")
 
     # 2. Create Schedule
+    eff_flow_type = req.flow_type or 'api'
+    eff_dast_enabled = bool(req.dast_enabled) and (eff_flow_type not in ('mobile', 'performance'))
+    eff_dast_mode = 'active' if str(req.dast_mode or '').lower() == 'active' else 'passive'
+
     new_schedule = ScheduleModel(
         name=req.name,
         type=sched_type,
@@ -73,11 +79,13 @@ def trigger_execution(
         run_at=datetime.now(timezone.utc), # One-off
         status='active',
         max_concurrency=req.max_concurrency, # Save max_concurrency
-        flow_type=req.flow_type or 'api', # Track if this is an E2E or API run
+        flow_type=eff_flow_type, # Track if this is an E2E or API run
         capture_video=req.capture_video,
         capture_screenshot=req.capture_screenshot,
         visible_execution=req.visible_execution,
         is_manual=True,
+        dast_enabled=eff_dast_enabled,
+        dast_mode=eff_dast_mode,
         duration_seconds=req.timeout_ms, # Repurposing duration_seconds for step timeout in E2E
         virtual_users=req.virtual_users, # Repurposing for retryActions
         ramp_up_seconds=req.ramp_up_seconds, # Repurposing for retryTest
@@ -108,6 +116,14 @@ def trigger_execution(
         except Exception:
             pass
 
+    if req.dast_enabled:
+        from app.services.dast_service import DastService
+        DastService.store_dast_options(
+            new_schedule.id,
+            enabled=True,
+            mode='active' if req.dast_mode == 'active' else 'passive',
+        )
+
     from app.tasks.execution_tasks import celery_execute_job
     from app.services.audit_service import AuditService
 
@@ -127,7 +143,9 @@ def trigger_execution(
             "environment_id": req.environment_id,
             "product_id": req.product_id,
             "feature_id": req.feature_id,
-            "visible_execution": req.visible_execution
+            "visible_execution": req.visible_execution,
+            "dast_enabled": bool(req.dast_enabled),
+            "dast_mode": req.dast_mode or "passive"
         }
     )
 
@@ -505,17 +523,25 @@ def get_execution_status(
     passed_steps = max(0, total_steps - failed_steps)
     duration_ms = sum(int(getattr(r, "response_time", 0) or 0) for r in records)
 
-    raw_status = (schedule.last_run_status or schedule.status or "running").lower()
-    if raw_status == "cancelled" or (schedule.status or "").lower() == "cancelled":
-        normalized_status = "cancelled"
-    elif raw_status in ("running", "pending", "queued"):
-        normalized_status = "running"
-    elif raw_status in ("failed", "error", "failure") or (total_steps > 0 and failed_steps > 0):
-        normalized_status = "failed"
-    elif raw_status in ("success", "passed", "completed") or (total_steps > 0 and failed_steps == 0 and raw_status != "active"):
-        normalized_status = "passed"
-    else:
-        normalized_status = "running"
+    from app.services.dast_service import DastService
+    from app.models.dast_models import DastScanModel
+
+    live_dast = DastService.get_live_status(schedule.id) if (schedule.status or '').lower() != 'cancelled' else None
+    normalized_status = DastService.compute_ci_execution_status(
+        schedule_status=schedule.status,
+        last_run_status=schedule.last_run_status,
+        total_steps=total_steps,
+        failed_steps=failed_steps,
+        dast_live_status=live_dast,
+    )
+
+    dast_row = (
+        db.query(DastScanModel)
+        .filter(DastScanModel.schedule_id == schedule.id)
+        .order_by(DastScanModel.id.desc())
+        .first()
+    )
+    dast_summary = DastService.serialize_scan_summary(dast_row)
 
     return {
         "schedule_id": schedule.id,
@@ -528,6 +554,10 @@ def get_execution_status(
         "failed_steps": failed_steps,
         "duration_ms": duration_ms,
         "last_run": schedule.last_run,
+        "dast_enabled": bool(getattr(schedule, "dast_enabled", False)),
+        "dast_mode": getattr(schedule, "dast_mode", "passive") or "passive",
+        "dast_live_status": live_dast if normalized_status == "running" else None,
+        "dast_scan": dast_summary,
     }
 
 

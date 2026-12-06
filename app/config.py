@@ -41,6 +41,13 @@ class Settings(BaseSettings):
     VERIFY_SSL: bool = False   # Set to True in production
     WEB_INSPECTOR_ALLOW_LOCAL: bool = True
 
+    # OWASP ZAP DAST Integration
+    ZAP_API_URL: str = "http://zap:8080"
+    ZAP_PROXY_URL: str = "http://zap:8080"
+    ZAP_API_KEY: str = "flow_zap_api_key"
+    ZAP_PASSIVE_WAIT_SECONDS: int = 30
+    ZAP_ACTIVE_SCAN_TIMEOUT_SECONDS: int = 180
+
     model_config = SettingsConfigDict(
         env_file=ENV_PATH, env_file_encoding="utf-8", extra="ignore"
     )

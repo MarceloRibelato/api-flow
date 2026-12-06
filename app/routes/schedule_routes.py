@@ -31,6 +31,8 @@ class ScheduleCreate(BaseModel):
     duration_seconds: Optional[int] = None
     ramp_up_seconds: Optional[int] = None
     dataset: Optional[List[Dict[str, Any]]] = None
+    dast_enabled: Optional[bool] = False
+    dast_mode: Optional[str] = 'passive'
 
 class ScheduleOut(BaseModel):
     id: int
@@ -53,6 +55,9 @@ class ScheduleOut(BaseModel):
     virtual_users: Optional[int] = None
     duration_seconds: Optional[int] = None
     ramp_up_seconds: Optional[int] = None
+    dast_enabled: Optional[bool] = False
+    dast_mode: Optional[str] = 'passive'
+    dast_live_status: Optional[Dict[str, Any]] = None
     
     model_config = ConfigDict(from_attributes=True)
 
@@ -64,10 +69,14 @@ def create_schedule(schedule_in: ScheduleCreate, db: Session = Depends(get_db), 
     if not schedule_in.cron_expression and not schedule_in.run_at:
         raise HTTPException(status_code=400, detail="Must provide cron_expression OR run_at")
         
+    eff_flow_type = schedule_in.flow_type or 'api'
+    eff_dast_enabled = bool(schedule_in.dast_enabled) and (eff_flow_type not in ('mobile', 'performance'))
+    eff_dast_mode = 'active' if str(schedule_in.dast_mode or '').lower() == 'active' else 'passive'
+
     db_schedule = ScheduleModel(
         name=schedule_in.name,
         type=schedule_in.type,
-        flow_type=schedule_in.flow_type or 'api',
+        flow_type=eff_flow_type,
         target_id=schedule_in.target_id,
         environment_id=schedule_in.environment_id,
         cron_expression=schedule_in.cron_expression,
@@ -81,7 +90,9 @@ def create_schedule(schedule_in: ScheduleCreate, db: Session = Depends(get_db), 
         virtual_users=schedule_in.virtual_users,
         duration_seconds=schedule_in.duration_seconds,
         ramp_up_seconds=schedule_in.ramp_up_seconds,
-        dataset=schedule_in.dataset
+        dataset=schedule_in.dataset,
+        dast_enabled=eff_dast_enabled,
+        dast_mode=eff_dast_mode
     )
     db.add(db_schedule)
     db.commit()
@@ -106,7 +117,9 @@ def create_schedule(schedule_in: ScheduleCreate, db: Session = Depends(get_db), 
             "target_id": db_schedule.target_id,
             "project_id": db_schedule.target_id if db_schedule.type == 'feature' else None,
             "feature_id": db_schedule.target_id if db_schedule.type == 'feature' else None,
-            "cron_expression": db_schedule.cron_expression
+            "cron_expression": db_schedule.cron_expression,
+            "dast_enabled": eff_dast_enabled,
+            "dast_mode": eff_dast_mode
         }
     )
     
@@ -146,6 +159,14 @@ def get_schedule(schedule_id: int, db: Session = Depends(get_db), current_user: 
     # Manually map environment_name
     if schedule.environment:
         schedule.environment_name = schedule.environment.name
+    if getattr(schedule, 'status', None) not in ('completed', 'failure', 'cancelled'):
+        try:
+            from app.services.dast_service import DastService
+            schedule.dast_live_status = DastService.get_live_status(schedule_id)
+        except Exception:
+            schedule.dast_live_status = None
+    else:
+        schedule.dast_live_status = None
     return schedule
 
 @router.delete("/{schedule_id}")
