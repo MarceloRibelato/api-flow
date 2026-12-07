@@ -164,16 +164,12 @@ def get_profile(current_user: UserDB = Depends(get_current_user), db: Session = 
     license_expires = None
     try:
         from app.models.company_models import CompanyDB
-        import os
-        from jose import jwt
-        
+        from app.services.license_utils import decode_offline_license
+
         company = db.query(CompanyDB).filter(CompanyDB.id == current_user.company_id).first()
         if company and company.license_key:
-            public_key_path = os.path.join(os.path.dirname(__file__), "..", "public_key.pem")
-            if os.path.exists(public_key_path):
-                with open(public_key_path, "rb") as pub_f:
-                    pub_key = pub_f.read()
-                payload = jwt.decode(company.license_key, pub_key, algorithms=["RS256"])
+            payload = decode_offline_license(company.license_key)
+            if payload:
                 license_plan = payload.get("plan", "basic")
                 license_expires = payload.get("exp")
     except Exception as e:
@@ -263,12 +259,14 @@ class LicenseKeyReq(BaseModel):
 
 @router.post("/update_license")
 def update_license(req: LicenseKeyReq, current_user: UserDB = Depends(get_current_user), db: Session = Depends(get_db)):
+    if current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Acesso restrito a administradores.")
     try:
         from app.models.company_models import CompanyDB
         company = db.query(CompanyDB).filter(CompanyDB.id == current_user.company_id).first()
         if not company:
             return {"error": "Company not found"}
-            
+
         company.license_key = req.key
         db.commit()
         return {"success": True, "message": "License updated successfully"}

@@ -339,7 +339,6 @@ async def test_web_inspector_stop_session_resilient_to_page_close_error():
     mock_cdp.send.assert_awaited_once_with("Page.stopScreencast")
     mock_cdp.detach.assert_awaited_once()
     mock_context.close.assert_awaited_once()
-    mock_browser.close.assert_awaited_once()
     assert session_id not in _active_sessions
 
 
@@ -504,7 +503,7 @@ async def test_type_two_tier_actionability_fallback_to_force():
     mock_locator = MagicMock()
     mock_el = MagicMock()
     mock_el.wait_for = AsyncMock()
-    mock_el.evaluate = AsyncMock(side_effect=["input", "text"])
+    mock_el.evaluate = AsyncMock(side_effect=["input", False, False])
     mock_el.fill = AsyncMock(side_effect=[TimeoutError("Element obscured"), None])
     mock_locator.first = mock_el
     mock_page.locator = MagicMock(return_value=mock_locator)

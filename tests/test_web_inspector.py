@@ -254,26 +254,27 @@ class TestWebInspectorAutoCorrection(unittest.IsolatedAsyncioTestCase):
             "properties": {"selector": "#buy-btn-broken"}
         }
 
+        mock_db = MagicMock()
+        mock_settings = MagicMock()
+        mock_settings.ai_enabled = True
+        mock_settings.ai_provider = "flow_ia"
+        mock_settings.ai_api_key = "test-key"
+        mock_db.query.return_value.filter.return_value.first.return_value = mock_settings
+
+        llm_json = '{"chosen_id": "lws-complex-1", "confidence": 0.98, "reasoning": "Corresponde ao CTA de compra"}'
+        llm_parsed = {"chosen_id": "lws-complex-1", "confidence": 0.98, "reasoning": "Corresponde ao CTA de compra"}
+
         with patch.object(_WebInspectorServiceImpl, "get_snapshot", new_callable=AsyncMock) as mock_snap, \
-             patch.object(_WebInspectorServiceImpl, "generate_selectors_for_element", new_callable=AsyncMock) as mock_gen:
+             patch.object(_WebInspectorServiceImpl, "generate_selectors_for_element", new_callable=AsyncMock) as mock_gen, \
+             patch("app.database.SessionLocal", return_value=mock_db), \
+             patch("app.services.analysis_service.AnalysisService._call_llm", return_value=llm_json), \
+             patch("app.services.skill_service._robust_json_parse", return_value=llm_parsed):
 
             mock_snap.return_value = ({"tree": mock_tree}, None)
             mock_gen.return_value = {
                 "success": True,
                 "selectors": [{"name": "Class", "value": "div.cta-btn", "count": 1}]
             }
-
-            mock_db = MagicMock()
-            mock_db_module.SessionLocal.return_value = mock_db
-            mock_settings = MagicMock()
-            mock_settings.ai_enabled = True
-            mock_settings.ai_provider = "flow_ia"
-            mock_settings.ai_api_key = "test-key"
-            mock_db.query.return_value.filter.return_value.first.return_value = mock_settings
-
-            # LLM returns matched element id
-            mock_analysis_module.AnalysisService._call_llm.return_value = '{"chosen_id": "lws-complex-1", "confidence": 0.98, "reasoning": "Corresponde ao CTA de compra"}'
-            mock_skill_module._robust_json_parse.side_effect = lambda t: {"chosen_id": "lws-complex-1", "confidence": 0.98, "reasoning": "Corresponde ao CTA de compra"}
 
             from app.services.web_inspector_service import _active_sessions
             _active_sessions["test-session-3"] = {"user_id": 99}

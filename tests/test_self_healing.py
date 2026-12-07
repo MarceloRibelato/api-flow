@@ -81,7 +81,7 @@ async def test_ai_fallback_triggered_when_heuristic_fails():
 
     mock_healed_el = MagicMock()
     mock_healed_el.wait_for = AsyncMock()
-    mock_healed_el.evaluate = AsyncMock(side_effect=["input", "text"])
+    mock_healed_el.evaluate = AsyncMock(side_effect=["input", False, False])
     mock_healed_el.fill = AsyncMock()
 
     mock_broken_loc = MagicMock()

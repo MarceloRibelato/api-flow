@@ -286,10 +286,18 @@ class DashboardService:
             start_date_query = start_date_query.replace(tzinfo=timezone.utc)
 
         ModelClass = HistoryService.get_model(execution_type)
-        
+
+        # Build dialect-safe daily bucket expression (Postgres date_trunc vs SQLite strftime)
+        is_sqlite = bool(db.bind and getattr(db.bind.dialect, "name", "") == "sqlite")
+        day_expr = (
+            func.strftime("%Y-%m-%d", ModelClass.created_at)
+            if is_sqlite
+            else func.date_trunc("day", ModelClass.created_at)
+        )
+
         # Build query for aggregations
         query = db.query(
-            func.date_trunc('day', ModelClass.created_at).label('day'),
+            day_expr.label('day'),
             func.count(ModelClass.id).label('total'),
             func.count(case((ModelClass.error_message.isnot(None), 1))).label('failures')
         )
@@ -314,7 +322,7 @@ class DashboardService:
         for row in raw_data:
             if not row.day:
                 continue
-            day_str = row.day.strftime('%Y-%m-%d')
+            day_str = row.day.strftime('%Y-%m-%d') if hasattr(row.day, 'strftime') else str(row.day)[:10]
 
             if is_today or (start_date and end_date and (end_date - start_date).days == 0):
                 target_day = start_date.strftime('%Y-%m-%d') if start_date else (datetime.now(timezone.utc).strftime('%Y-%m-%d'))

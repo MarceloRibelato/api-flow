@@ -323,7 +323,7 @@ async def test_execute_step_password_masking():
     mock_locator = MagicMock()
     mock_el = MagicMock()
     mock_el.wait_for = AsyncMock()
-    mock_el.evaluate = AsyncMock(side_effect=["input", "password"])
+    mock_el.evaluate = AsyncMock(side_effect=["input", False, False])
     mock_el.fill = AsyncMock()
     mock_locator.first = mock_el
     mock_page.locator = MagicMock(return_value=mock_locator)

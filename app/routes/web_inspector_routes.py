@@ -7,7 +7,7 @@ import uuid
 import json
 from jose import jwt, JWTError
 
-from app.auth import get_current_user, SECRET_KEY, ALGORITHM
+from app.auth import get_current_user, authenticate_ws_token
 from app.models.user_models import UserDB
 from app.services.web_inspector_service import WebInspectorService
 
@@ -21,27 +21,11 @@ class SessionStartPayload(BaseModel):
 
 @router.websocket("/session/ws/{session_id}")
 async def websocket_endpoint(websocket: WebSocket, session_id: str, token: Optional[str] = Query(None)):
-    # Validate JWT token if provided in query string
-    ws_user_id = None
-    if token:
-        try:
-            payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-            username: str = payload.get("sub")
-            if not username:
-                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-                return
-            from app.database import SessionLocal
-            from app.models.user_models import UserDB
-            db = SessionLocal()
-            try:
-                user = db.query(UserDB).filter(UserDB.username == username).first()
-                if user:
-                    ws_user_id = user.id
-            finally:
-                db.close()
-        except Exception:
-            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-            return
+    # Strictly enforce JWT / API Key authentication for WebSocket handshake
+    ws_user_id = authenticate_ws_token(token)
+    if ws_user_id is None:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
 
     await websocket.accept()
     logger.info(f"🟢 [WebSocket] Client connected to session {session_id}")

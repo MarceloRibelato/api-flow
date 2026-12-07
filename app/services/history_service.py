@@ -313,7 +313,12 @@ class HistoryService:
         if node_id:
             query = query.filter(ModelClass.node_id == str(node_id))
         if execution_type and schedule_id is None:
-            query = query.filter(ModelClass.execution_type == execution_type)
+            if execution_type == 'web':
+                query = query.filter(ModelClass.execution_type.in_(['web', 'e2e']))
+            elif execution_type == 'mobile':
+                query = query.filter(ModelClass.execution_type.in_(['mobile', 'app']))
+            else:
+                query = query.filter(ModelClass.execution_type == execution_type)
         if method:
             query = query.filter(ModelClass.method == method.upper())
         if status_code is not None:

@@ -74,20 +74,11 @@ def create_product(
     # Check max projects limit based on license
     from app.models.company_models import CompanyDB
     from app.models.product_models import ProductModel
-    from jose import jwt
-    
+    from app.services.license_utils import get_plan_limits
+
     company = db.query(CompanyDB).filter(CompanyDB.id == current_user.company_id).first()
-    max_projects = 2 # Basic default
-    if company and company.license_key:
-        try:
-            with open("public_key.pem", "rb") as key_file:
-                pub_key = key_file.read()
-            payload = jwt.decode(company.license_key, pub_key, algorithms=["RS256"])
-            max_projects = payload.get("max_projects", 2)
-            if payload.get("plan") == "enterprise":
-                max_projects = 999
-        except Exception:
-            pass
+    limits = get_plan_limits(company.license_key if company else None)
+    max_projects = limits["max_projects"]
             
     current_projects_count = db.query(ProductModel).filter(ProductModel.company_id == current_user.company_id).count()
     if current_projects_count >= max_projects:

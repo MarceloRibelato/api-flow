@@ -138,12 +138,14 @@ async def lifespan(app: FastAPI):
         scheduler_service.scheduler.shutdown()
 
 # ===== APP INIT =====
+_is_prod = (os.getenv("ENVIRONMENT") or "").strip().lower() == "production"
+
 app = FastAPI(
     title="QA WorkFlow API",
     description="API para gerenciamento de fluxos de trabalho de QA",
     version="1.0.0",
-    docs_url="/docs",
-    redoc_url="/redoc",
+    docs_url=None if _is_prod else "/docs",
+    redoc_url=None if _is_prod else "/redoc",
     root_path="/api" if "db" in settings.DATABASE_URL or os.path.exists("/.dockerenv") else "",
     lifespan=lifespan
 )
@@ -205,10 +207,29 @@ async def global_exception_handler(request: Request, exc: Exception):
         content={"detail": "Ocorreu um erro interno no servidor."},
     )
 
+_SENSITIVE_QUERY_KEYS = {"token", "api_key", "apikey", "password", "secret", "access_token", "refresh_token"}
+
+
+def _redact_url_for_log(url_str: str) -> str:
+    """Masks sensitive query parameter values before writing URLs to application logs."""
+    try:
+        from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+        parts = urlsplit(str(url_str))
+        if not parts.query:
+            return str(url_str)
+        filtered = [
+            (k, "***MASKED***" if k.lower() in _SENSITIVE_QUERY_KEYS else v)
+            for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        ]
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(filtered), parts.fragment))
+    except Exception:
+        return str(url_str).split("?", 1)[0]
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
     from fastapi.encoders import jsonable_encoder
-    logger.error(f"❌ Validation Error for request {request.method} {request.url}: {exc.errors()}")
+    logger.error(f"❌ Validation Error for request {request.method} {_redact_url_for_log(request.url)}: {exc.errors()}")
     return JSONResponse(
         status_code=422,
         content={"detail": jsonable_encoder(exc.errors())},
@@ -272,22 +293,27 @@ app.include_router(dashboard_router, prefix="/api")
 # Proxy Router for bypassing CORS
 from app.routes.proxy_routes import router as proxy_router
 app.include_router(proxy_router)
+app.include_router(proxy_router, prefix="/api")
 
 # Front Recording Router
 from app.routes.front_recording_routes import router as front_recording_router
 app.include_router(front_recording_router)
+app.include_router(front_recording_router, prefix="/api")
 
 # Performance Testing Router
 from app.routes.performance_routes import router as performance_router
 app.include_router(performance_router)
+app.include_router(performance_router, prefix="/api")
 
 # Integration Router
 from app.routes.integration_routes import router as integration_router
 app.include_router(integration_router)
+app.include_router(integration_router, prefix="/api")
 
 # Landing Routes
 from app.routes.landing_routes import router as landing_router
 app.include_router(landing_router, tags=["Landing Page"])
+app.include_router(landing_router, prefix="/api", tags=["Landing Page"])
 
 # Mount Videos Static Directory (support both /videos and /api/videos for proxy flexibility)
 from fastapi.staticfiles import StaticFiles
@@ -306,7 +332,7 @@ app.mount("/screenshots", StaticFiles(directory=SCREENSHOT_DIR), name="screensho
 app.mount("/api/screenshots", StaticFiles(directory=SCREENSHOT_DIR), name="api_screenshots")
 
 # Middleware para log de requests
-SKIP_LOG_PATHS = {"/", "/status", "/favicon.ico"}
+SKIP_LOG_PATHS = {"/", "/status", "/health/ready", "/api/health/ready", "/favicon.ico"}
 
 @app.middleware("http")
 async def log_requests(request, call_next):
@@ -314,23 +340,21 @@ async def log_requests(request, call_next):
     if request.url.path in SKIP_LOG_PATHS or request.url.path.startswith(("/videos/", "/screenshots/", "/api/videos/", "/api/screenshots/")):
         return await call_next(request)
 
-    logger.debug(f"REQUEST: {request.method} {request.url}")
+    safe_url = _redact_url_for_log(request.url)
+    logger.debug(f"REQUEST: {request.method} {safe_url}")
 
     try:
         response = await call_next(request)
         if response.status_code == 404:
-            logger.warning(f"🔍 [404 Diagnostic] Path: {request.url.path} | Method: {request.method} | Params: {request.query_params}")
-            # Log all registered routes for comparison when 404 occurs
-            # routes = [r.path for r in request.app.routes]
-            # logger.debug(f"🔍 [404 Diagnostic] Available: {routes}")
+            logger.warning(f"🔍 [404 Diagnostic] Path: {request.url.path} | Method: {request.method} | Params: {_redact_url_for_log(request.url)}")
         
         if response.status_code >= 400:
-            logger.warning(f"RESPONSE: {request.method} {request.url} - Status: {response.status_code}")
+            logger.warning(f"RESPONSE: {request.method} {safe_url} - Status: {response.status_code}")
         else:
-            logger.debug(f"RESPONSE: {request.method} {request.url} - Status: {response.status_code}")
+            logger.debug(f"RESPONSE: {request.method} {safe_url} - Status: {response.status_code}")
         return response
     except Exception as e:
-        logger.error(f"ERROR in {request.method} {request.url}: {str(e)}")
+        logger.error(f"ERROR in {request.method} {safe_url}: {str(e)}")
         raise
 
 # Rotas Utilitárias
@@ -346,6 +370,36 @@ def read_root():
 def api_status():
     routes = [{"path": getattr(route, "path", str(route)), "name": getattr(route, "name", "unknown")} for route in app.routes]
     return {"status": "online", "total_routes": len(routes)}
+
+
+@app.get("/health/ready", tags=["System"])
+@app.get("/api/health/ready", tags=["System"])
+def readiness_check():
+    from sqlalchemy import text
+    from app.database import SessionLocal
+    import redis as redis_lib
+
+    checks = {"db": "error", "redis": "error"}
+    db = SessionLocal()
+    try:
+        db.execute(text("SELECT 1"))
+        checks["db"] = "ok"
+    except Exception as exc:
+        logger.error(f"Readiness DB check failed: {exc}")
+    finally:
+        db.close()
+
+    try:
+        redis_url = os.getenv("REDIS_URL") or os.getenv("CELERY_BROKER_URL") or "redis://localhost:6379/0"
+        r = redis_lib.Redis.from_url(redis_url, socket_connect_timeout=2, socket_timeout=2)
+        if r.ping():
+            checks["redis"] = "ok"
+    except Exception as exc:
+        logger.error(f"Readiness Redis check failed: {exc}")
+
+    if checks["db"] == "ok" and checks["redis"] == "ok":
+        return {"status": "ready", **checks}
+    return JSONResponse(status_code=503, content={"status": "degraded", **checks})
 
 @app.get("/api-validation", include_in_schema=False)
 @app.get("/api/api-validation", include_in_schema=False)

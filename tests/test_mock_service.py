@@ -60,7 +60,7 @@ def test_match_rule_url_contains_entire_url_without_key():
     rules = [rule_url, rule_default]
 
     # Caso A: A URL contém 400 no path
-    matched_a = MockExecutionEngine.match_rule(
+    matched_a, _ = MockExecutionEngine.match_rule(
         rules=rules,
         method="GET",
         path="/v1/status/400/details",
@@ -73,7 +73,7 @@ def test_match_rule_url_contains_entire_url_without_key():
     assert matched_a.response_status == 400
 
     # Caso B: A URL contém 400 na query string
-    matched_b = MockExecutionEngine.match_rule(
+    matched_b, _ = MockExecutionEngine.match_rule(
         rules=rules,
         method="GET",
         path="/v1/search",
@@ -86,7 +86,7 @@ def test_match_rule_url_contains_entire_url_without_key():
     assert matched_b.response_status == 400
 
     # Caso C: A URL NÃO contém 400
-    matched_c = MockExecutionEngine.match_rule(
+    matched_c, _ = MockExecutionEngine.match_rule(
         rules=rules,
         method="GET",
         path="/v1/search",
@@ -196,7 +196,7 @@ def test_mock_engine_matches_imported_404_and_504_rules():
     ]
 
     # 1. Requisição normal -> deve retornar 200 OK (default)
-    matched_default = MockExecutionEngine.match_rule(
+    matched_default, _ = MockExecutionEngine.match_rule(
         rules=rule_objects,
         method="GET",
         path="/api/v1/users",
@@ -208,7 +208,7 @@ def test_mock_engine_matches_imported_404_and_504_rules():
     assert matched_default.response_status == 200
 
     # 2. Requisição com ?error=404 -> deve retornar 404 Not Found
-    matched_404 = MockExecutionEngine.match_rule(
+    matched_404, _ = MockExecutionEngine.match_rule(
         rules=rule_objects,
         method="GET",
         path="/api/v1/users",
@@ -221,7 +221,7 @@ def test_mock_engine_matches_imported_404_and_504_rules():
     assert "404 Not Found" in matched_404.name
 
     # 3. Requisição com ?error=504 -> deve retornar 504 Gateway Timeout
-    matched_504 = MockExecutionEngine.match_rule(
+    matched_504, _ = MockExecutionEngine.match_rule(
         rules=rule_objects,
         method="GET",
         path="/api/v1/users",
@@ -589,7 +589,7 @@ def test_match_rule_with_api_version_prefix_normalization():
     rules = [rule_pet]
 
     # Chamada enviada pelo cliente com /api/v3/pet
-    matched = MockExecutionEngine.match_rule(
+    matched, _ = MockExecutionEngine.match_rule(
         rules=rules,
         method="POST",
         path="/api/v3/pet",
@@ -643,7 +643,7 @@ def test_mock_engine_matches_body_field_and_stringified_conditions():
     )
 
     # 1. Deve acionar a regra 404 quando o body tiver name == "doggie"
-    matched_404 = MockExecutionEngine.match_rule(
+    matched_404, _ = MockExecutionEngine.match_rule(
         rules=[rule_default, rule_404_str],
         method="POST",
         path="/api/v3/pet",
@@ -656,7 +656,7 @@ def test_mock_engine_matches_body_field_and_stringified_conditions():
     assert matched_404.response_status == 404
 
     # 2. Deve cair no fallback 201 quando o body tiver name diferente
-    matched_201 = MockExecutionEngine.match_rule(
+    matched_201, _ = MockExecutionEngine.match_rule(
         rules=[rule_default, rule_404_str],
         method="POST",
         path="/api/v3/pet",
@@ -685,7 +685,7 @@ def test_mock_engine_nested_body_and_bracket_notation():
         is_active=True
     )
 
-    matched = MockExecutionEngine.match_rule(
+    matched, _ = MockExecutionEngine.match_rule(
         rules=[rule_cat],
         method="POST",
         path="/pet",

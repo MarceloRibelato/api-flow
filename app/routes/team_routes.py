@@ -15,6 +15,15 @@ from app.routes.mock_routes import generate_unique_mock_slug
 router = APIRouter()
 
 
+def _get_authorized_team(db: Session, team_id: int, current_user: UserDB) -> TeamDB:
+    team = db.query(TeamDB).filter(TeamDB.id == team_id).first()
+    if not team:
+        raise HTTPException(status_code=404, detail="Time não encontrado.")
+    if current_user.company_id and team.company_id and team.company_id != current_user.company_id:
+        raise HTTPException(status_code=403, detail="Acesso negado ao time de outra empresa.")
+    return team
+
+
 @router.get("/v1/teams")
 @router.get("/teams")
 def list_teams(db: Session = Depends(get_db), current_user: Optional[UserDB] = Depends(get_current_user)):
@@ -74,11 +83,9 @@ def create_team(payload: Dict[str, Any] = Body(...), db: Session = Depends(get_d
 
 @router.get("/v1/teams/{team_id}")
 @router.get("/teams/{team_id}")
-def get_team(team_id: int, db: Session = Depends(get_db)):
+def get_team(team_id: int, db: Session = Depends(get_db), current_user: UserDB = Depends(get_current_user)):
     """Obtém detalhes de um time específico."""
-    team = db.query(TeamDB).filter(TeamDB.id == team_id).first()
-    if not team:
-        raise HTTPException(status_code=404, detail="Time não encontrado.")
+    team = _get_authorized_team(db, team_id, current_user)
 
     return {
         "id": team.id,
@@ -96,11 +103,9 @@ def get_team(team_id: int, db: Session = Depends(get_db)):
 @router.put("/teams/{team_id}")
 @router.patch("/v1/teams/{team_id}")
 @router.patch("/teams/{team_id}")
-def update_team(team_id: int, payload: Dict[str, Any] = Body(...), db: Session = Depends(get_db)):
+def update_team(team_id: int, payload: Dict[str, Any] = Body(...), db: Session = Depends(get_db), current_user: UserDB = Depends(get_current_user)):
     """Atualiza as informações de um time."""
-    team = db.query(TeamDB).filter(TeamDB.id == team_id).first()
-    if not team:
-        raise HTTPException(status_code=404, detail="Time não encontrado.")
+    team = _get_authorized_team(db, team_id, current_user)
 
     if "name" in payload and payload["name"].strip():
         team.name = payload["name"].strip()
@@ -124,11 +129,9 @@ def update_team(team_id: int, payload: Dict[str, Any] = Body(...), db: Session =
 
 @router.delete("/v1/teams/{team_id}")
 @router.delete("/teams/{team_id}")
-def delete_team(team_id: int, db: Session = Depends(get_db)):
+def delete_team(team_id: int, db: Session = Depends(get_db), current_user: UserDB = Depends(get_current_user)):
     """Exclui um time e seus mocks associados (desvinculando produtos)."""
-    team = db.query(TeamDB).filter(TeamDB.id == team_id).first()
-    if not team:
-        raise HTTPException(status_code=404, detail="Time não encontrado.")
+    team = _get_authorized_team(db, team_id, current_user)
 
     db.query(ProductModel).filter(ProductModel.team_id == team_id).update(
         {ProductModel.team_id: None}, synchronize_session=False
@@ -140,11 +143,9 @@ def delete_team(team_id: int, db: Session = Depends(get_db)):
 
 @router.get("/v1/teams/{team_id}/products")
 @router.get("/teams/{team_id}/products")
-def list_team_products(team_id: int, db: Session = Depends(get_db), current_user: Optional[UserDB] = Depends(get_current_user)):
+def list_team_products(team_id: int, db: Session = Depends(get_db), current_user: UserDB = Depends(get_current_user)):
     """Lista todos os projetos (produtos) pertencentes a um time específico."""
-    team = db.query(TeamDB).filter(TeamDB.id == team_id).first()
-    if not team:
-        raise HTTPException(status_code=404, detail="Time não encontrado.")
+    team = _get_authorized_team(db, team_id, current_user)
 
     query = db.query(ProductModel).filter(ProductModel.team_id == team_id)
     if current_user and current_user.company_id:
@@ -174,11 +175,9 @@ def list_team_products(team_id: int, db: Session = Depends(get_db), current_user
 
 @router.get("/v1/teams/{team_id}/mocks")
 @router.get("/teams/{team_id}/mocks")
-def list_team_mocks(team_id: int, db: Session = Depends(get_db)):
+def list_team_mocks(team_id: int, db: Session = Depends(get_db), current_user: UserDB = Depends(get_current_user)):
     """Lista todos os mocks pertencentes a um time específico."""
-    team = db.query(TeamDB).filter(TeamDB.id == team_id).first()
-    if not team:
-        raise HTTPException(status_code=404, detail="Time não encontrado.")
+    team = _get_authorized_team(db, team_id, current_user)
 
     mocks = db.query(ServiceMockDB).filter(ServiceMockDB.team_id == team_id).all()
     result = []
@@ -203,26 +202,15 @@ def list_team_mocks(team_id: int, db: Session = Depends(get_db)):
 
 @router.post("/v1/teams/{team_id}/mocks")
 @router.post("/teams/{team_id}/mocks")
-def create_team_mock(team_id: int, payload: Dict[str, Any] = Body(...), db: Session = Depends(get_db), current_user: Optional[UserDB] = Depends(get_current_user)):
+def create_team_mock(team_id: int, payload: Dict[str, Any] = Body(...), db: Session = Depends(get_db), current_user: UserDB = Depends(get_current_user)):
     """Cria um novo servidor mock associado ao time."""
-    team = db.query(TeamDB).filter(TeamDB.id == team_id).first()
-    if not team:
-        raise HTTPException(status_code=404, detail="Time não encontrado.")
+    team = _get_authorized_team(db, team_id, current_user)
 
     # Validação de plano/limite de mocks se houver empresa
     if current_user and current_user.company_id:
+        from app.services.license_utils import get_plan_limits
         company = db.query(CompanyDB).filter(CompanyDB.id == current_user.company_id).first()
-        max_mocks = 2
-        if company and company.license_key:
-            try:
-                with open("public_key.pem", "rb") as key_file:
-                    pub_key = key_file.read()
-                token_payload = jwt.decode(company.license_key, pub_key, algorithms=["RS256"])
-                max_mocks = token_payload.get("max_mocks", 2)
-                if token_payload.get("plan") == "enterprise":
-                    max_mocks = 999
-            except Exception:
-                pass
+        max_mocks = get_plan_limits(company.license_key if company else None)["max_mocks"]
 
         current_mocks_count = db.query(ServiceMockDB).join(TeamDB, ServiceMockDB.team_id == TeamDB.id).filter(TeamDB.company_id == current_user.company_id).count()
         if current_mocks_count >= max_mocks:

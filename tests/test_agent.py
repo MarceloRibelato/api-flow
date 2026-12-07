@@ -10,7 +10,7 @@ def test_get_settings_creates_default(client, db_session):
     assert response.status_code == 200
     data = response.json()
     assert data["ai_enabled"] is True
-    assert data["ai_provider"] == "openai"
+    assert data["ai_provider"] == "flow_ia"
     assert data["ai_api_key"] is None
 
 def test_update_settings(client, db_session):

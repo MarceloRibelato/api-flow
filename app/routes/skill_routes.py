@@ -39,12 +39,10 @@ def _resolve_user_and_company(
 
     eff_company_id = current_user.company_id
     if company_id is not None and company_id != current_user.company_id:
-        if current_user.role != "admin":
-            raise HTTPException(
-                status_code=403, 
-                detail="Acesso não autorizado: você não tem permissão para operar em outra organização."
-            )
-        eff_company_id = company_id
+        raise HTTPException(
+            status_code=403,
+            detail="Acesso não autorizado: você não tem permissão para operar em outra organização."
+        )
 
     return eff_user_id, eff_company_id
 
@@ -78,8 +76,17 @@ def dump_flow(
     if current_user.role != "admin":
         raise HTTPException(status_code=403, detail="Acesso restrito a administradores.")
     from app.models.flow_models import FlowDB, FlowEdgeDB
+    from app.models.feature_models import FeatureModel
+    from app.models.product_models import ProductModel
     import uuid
-    flow = db.query(FlowDB).order_by(FlowDB.updated_at.desc()).first()
+    flow_q = db.query(FlowDB)
+    if current_user.company_id:
+        flow_q = (
+            flow_q.join(FeatureModel, FlowDB.project_id == FeatureModel.id)
+            .join(ProductModel, FeatureModel.product_id == ProductModel.id)
+            .filter(ProductModel.company_id == current_user.company_id)
+        )
+    flow = flow_q.order_by(FlowDB.updated_at.desc()).first()
     if not flow: return {"error": "no flow"}
     
     existing_edges = [(e.source, e.target) for e in flow.flow_edges]

@@ -23,7 +23,7 @@ def test_create_schedule_cron(client, db_session):
         "notifications_enabled": True
     }
 
-    response = client.post("/schedules/", headers=headers, json=payload)
+    response = client.post("/agendamentos/", headers=headers, json=payload)
     assert response.status_code == 200
     data = response.json()
     assert data["name"] == "Daily Health Check"
@@ -43,7 +43,7 @@ def test_create_schedule_run_at(client, db_session):
         "run_at": run_at
     }
 
-    response = client.post("/schedules/", headers=headers, json=payload)
+    response = client.post("/agendamentos/", headers=headers, json=payload)
     assert response.status_code == 200
     assert response.json()["status"] == "active"
 
@@ -51,14 +51,14 @@ def test_list_schedules(client, db_session):
     token = get_auth_token_and_admin(client, db_session, "sched_user_3")
     headers = {"Authorization": f"Bearer {token}"}
 
-    client.post("/schedules/", headers=headers, json={
+    client.post("/agendamentos/", headers=headers, json={
         "name": "List Test",
         "type": "feature",
         "target_id": 99,
         "cron_expression": "0 0 * * *"
     })
 
-    response = client.get("/schedules/", headers=headers)
+    response = client.get("/agendamentos/", headers=headers)
     assert response.status_code == 200
     assert len(response.json()) >= 1
 
@@ -67,7 +67,7 @@ def test_pause_and_resume_schedule(client, db_session):
     headers = {"Authorization": f"Bearer {token}"}
 
     # 1. Create
-    create_resp = client.post("/schedules/", headers=headers, json={
+    create_resp = client.post("/agendamentos/", headers=headers, json={
         "name": "Toggle Test",
         "type": "feature",
         "target_id": 100,
@@ -76,18 +76,18 @@ def test_pause_and_resume_schedule(client, db_session):
     sched_id = create_resp.json()["id"]
 
     # 2. Pause
-    pause_resp = client.post(f"/schedules/{sched_id}/pause", headers=headers)
+    pause_resp = client.post(f"/agendamentos/{sched_id}/pause", headers=headers)
     assert pause_resp.status_code == 200
     
-    get_resp = client.get("/schedules/", headers=headers)
+    get_resp = client.get("/agendamentos/", headers=headers)
     sched = next(s for s in get_resp.json() if s["id"] == sched_id)
     assert sched["status"] == "paused"
 
     # 3. Resume
-    resume_resp = client.post(f"/schedules/{sched_id}/resume", headers=headers)
+    resume_resp = client.post(f"/agendamentos/{sched_id}/resume", headers=headers)
     assert resume_resp.status_code == 200
     
-    get_resp = client.get("/schedules/", headers=headers)
+    get_resp = client.get("/agendamentos/", headers=headers)
     sched = next(s for s in get_resp.json() if s["id"] == sched_id)
     assert sched["status"] == "active"
 
@@ -95,7 +95,7 @@ def test_delete_schedule(client, db_session):
     token = get_auth_token_and_admin(client, db_session, "sched_user_5")
     headers = {"Authorization": f"Bearer {token}"}
 
-    create_resp = client.post("/schedules/", headers=headers, json={
+    create_resp = client.post("/agendamentos/", headers=headers, json={
         "name": "Delete Test",
         "type": "feature",
         "target_id": 101,
@@ -103,11 +103,11 @@ def test_delete_schedule(client, db_session):
     })
     sched_id = create_resp.json()["id"]
 
-    del_resp = client.delete(f"/schedules/{sched_id}", headers=headers)
+    del_resp = client.delete(f"/agendamentos/{sched_id}", headers=headers)
     assert del_resp.status_code == 200
 
     # Verify 404
-    get_resp = client.get("/schedules/", headers=headers)
+    get_resp = client.get("/agendamentos/", headers=headers)
     assert not any(s["id"] == sched_id for s in get_resp.json())
 
 def test_schedule_multi_tenant_isolation(client, db_session):
@@ -120,7 +120,7 @@ def test_schedule_multi_tenant_isolation(client, db_session):
     headers_b = {"Authorization": f"Bearer {token_b}"}
 
     # User A creates a schedule
-    client.post("/schedules/", headers=headers_a, json={
+    client.post("/agendamentos/", headers=headers_a, json={
         "name": "Secret A",
         "type": "feature",
         "target_id": 1,
@@ -128,7 +128,7 @@ def test_schedule_multi_tenant_isolation(client, db_session):
     })
 
     # User B should NOT see User A's schedule
-    resp_b = client.get("/schedules/", headers=headers_b)
+    resp_b = client.get("/agendamentos/", headers=headers_b)
     # Filter to look for User A's name just in case there are other global/test data
     names_b = [s["name"] for s in resp_b.json()]
     assert "Secret A" not in names_b
@@ -153,7 +153,7 @@ def test_create_schedule_e2e_flow_type(client, db_session):
         "notifications_enabled": False
     }
 
-    response = client.post("/schedules/", headers=headers, json=payload)
+    response = client.post("/agendamentos/", headers=headers, json=payload)
     assert response.status_code == 200
     data = response.json()
     assert data["name"] == "E2E Nightly Run"
@@ -173,7 +173,7 @@ def test_create_schedule_api_flow_type_default(client, db_session):
         "cron_expression": "0 6 * * *",
     }
 
-    response = client.post("/schedules/", headers=headers, json=payload)
+    response = client.post("/agendamentos/", headers=headers, json=payload)
     assert response.status_code == 200
     data = response.json()
     assert data.get("flow_type", "api") == "api"

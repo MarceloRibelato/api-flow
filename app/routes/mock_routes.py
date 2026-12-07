@@ -44,6 +44,10 @@ def list_project_mocks(
     current_user: UserDB = Depends(get_current_user)
 ):
     """Lista todos os servidores mock de um determinado projeto."""
+    product = db.query(ProductModel).filter(ProductModel.id == project_id).first()
+    if product and current_user.company_id and product.company_id and product.company_id != current_user.company_id:
+        raise HTTPException(status_code=403, detail="Acesso negado aos mocks de outra empresa.")
+
     mocks = db.query(ServiceMockDB).filter(ServiceMockDB.product_id == project_id).all()
     result = []
     for m in mocks:
@@ -66,29 +70,31 @@ def list_project_mocks(
 @router.post("/projects/{project_id}/mocks")
 def create_mock_server(project_id: int, payload: Dict[str, Any] = Body(...), db: Session = Depends(get_db), current_user: UserDB = Depends(get_current_user)):
     """Cria um novo servidor de mock no projeto."""
+    from app.services.license_utils import get_plan_limits
+
     company = db.query(CompanyDB).filter(CompanyDB.id == current_user.company_id).first()
-    max_mocks = 2 # Basic default
-    if company and company.license_key:
-        try:
-            with open("public_key.pem", "rb") as key_file:
-                pub_key = key_file.read()
-            token_payload = jwt.decode(company.license_key, pub_key, algorithms=["RS256"])
-            max_mocks = token_payload.get("max_mocks", 2)
-            if token_payload.get("plan") == "enterprise":
-                max_mocks = 999
-        except Exception:
-            pass
+    max_mocks = get_plan_limits(company.license_key if company else None)["max_mocks"]
 
     current_mocks_count = db.query(ServiceMockDB).join(ProductModel, ServiceMockDB.product_id == ProductModel.id).filter(ProductModel.company_id == current_user.company_id).count()
     if current_mocks_count >= max_mocks:
         raise HTTPException(status_code=402, detail="Mock limit reached for your current plan. Please upgrade to Enterprise.")
 
-    # Garantir que project_id é um produto existente
+    # Garantir que project_id pertence à empresa do usuário
     product = db.query(ProductModel).filter(ProductModel.id == project_id).first()
-    if not product:
-        product = db.query(ProductModel).first()
+    if product:
+        if current_user.company_id and product.company_id and product.company_id != current_user.company_id:
+            raise HTTPException(status_code=403, detail="Acesso negado a projeto de outra empresa.")
+    else:
+        fallback_q = db.query(ProductModel)
+        if current_user.company_id:
+            fallback_q = fallback_q.filter(ProductModel.company_id == current_user.company_id)
+        product = fallback_q.first()
         if not product:
-            product = ProductModel(name="Projeto Principal", description="Projeto Padrão")
+            product = ProductModel(
+                name="Projeto Principal",
+                description="Projeto Padrão",
+                company_id=current_user.company_id,
+            )
             db.add(product)
             db.flush()
         project_id = product.id

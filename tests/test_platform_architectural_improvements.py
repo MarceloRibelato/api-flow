@@ -162,23 +162,23 @@ def test_dashboard_service_multi_tenant_isolation(db_session: Session):
     # Test Summary Stats for Alpha
     stats_a = DashboardService.get_summary_stats(db_session, company_id=comp_a.id)
     assert stats_a["total_executions"] == 2
-    assert stats_a["total_errors"] == 1
+    assert stats_a["total_failures"] == 1
     assert stats_a["success_rate"] == 50.0
     assert stats_a["avg_response_time"] == 300.0
 
     # Test Summary Stats for Beta
     stats_b = DashboardService.get_summary_stats(db_session, company_id=comp_b.id)
     assert stats_b["total_executions"] == 3
-    assert stats_b["total_errors"] == 0
+    assert stats_b["total_failures"] == 0
     assert stats_b["success_rate"] == 100.0
     assert stats_b["avg_response_time"] == 100.0
 
     # Test Failures Isolation
-    errors_a = DashboardService.get_recent_errors(db_session, company_id=comp_a.id)
+    errors_a = DashboardService.get_recent_failures(db_session, company_id=comp_a.id)
     assert len(errors_a) == 1
     assert errors_a[0]["api_name"] == "Alpha Fail"
 
-    errors_b = DashboardService.get_recent_errors(db_session, company_id=comp_b.id)
+    errors_b = DashboardService.get_recent_failures(db_session, company_id=comp_b.id)
     assert len(errors_b) == 0
 
 

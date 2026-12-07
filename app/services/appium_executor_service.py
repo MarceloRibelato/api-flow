@@ -3,10 +3,36 @@ import json
 import time
 import os
 import re
+import subprocess
 import uuid
 import base64
 
 logger = logging.getLogger(__name__)
+
+_ANDROID_DEVICE_RE = re.compile(r"^[A-Za-z0-9._:\-]+$")
+_ANDROID_PKG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$")
+
+
+def _build_adb_base_cmd(device_name_or_arg: str = None) -> list:
+    """Builds a safe argument list for `adb` (never via shell=True)."""
+    if not device_name_or_arg:
+        return ["adb"]
+    raw = str(device_name_or_arg).strip()
+    if raw.startswith("-s "):
+        raw = raw[3:].strip()
+    if not raw or raw == "Android Emulator":
+        return ["adb"]
+    if not _ANDROID_DEVICE_RE.fullmatch(raw):
+        raise ValueError(f"Invalid Android device serial: {raw!r}")
+    return ["adb", "-s", raw]
+
+
+def _validate_android_package(pkg: str) -> str:
+    """Validates an Android package identifier against strict allowlist characters."""
+    cleaned = str(pkg or "").strip()
+    if not cleaned or not _ANDROID_PKG_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid Android package identifier: {pkg!r}")
+    return cleaned
 
 
 class AppiumExecutorService:
@@ -298,12 +324,19 @@ class AppiumExecutorService:
             if not is_ios:
                 try:
                     dev_name = self._settings.get("device_name")
-                    dev_arg = f"-s {dev_name}" if dev_name and dev_name != "Android Emulator" else ""
-                    import subprocess
-                    subprocess.run(
-                        f"adb {dev_arg} shell 'svc power stayon true; input keyevent 224; wm dismiss-keyguard' 2>/dev/null",
-                        shell=True, timeout=5
-                    )
+                    adb_cmd = _build_adb_base_cmd(dev_name)
+                    for adb_args in (
+                        ["shell", "svc", "power", "stayon", "true"],
+                        ["shell", "input", "keyevent", "224"],
+                        ["shell", "wm", "dismiss-keyguard"],
+                    ):
+                        subprocess.run(
+                            [*adb_cmd, *adb_args],
+                            shell=False,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=5,
+                        )
                     logger.info(f"📱 [Appium] Sent ADB wake, dismiss-keyguard and stayon commands to device ({dev_name or 'default'})")
                 except Exception as adb_err:
                     logger.debug(f"Device wake via ADB notice: {adb_err}")
@@ -608,12 +641,12 @@ class AppiumExecutorService:
         and resolves its MAIN/LAUNCHER activity via `resolve-activity` / `dumpsys package`
         to avoid opaque Appium 'No activity found' errors.
         """
-        import subprocess
-        import re
         try:
+            pkg = _validate_android_package(pkg)
+            adb_cmd = _build_adb_base_cmd(dev_arg)
             pm_path = subprocess.run(
-                f"adb {dev_arg} shell pm path {pkg}",
-                shell=True, capture_output=True, text=True, timeout=5
+                [*adb_cmd, "shell", "pm", "path", pkg],
+                shell=False, capture_output=True, text=True, timeout=5
             )
             if pm_path.returncode == 0 and not pm_path.stdout.strip():
                 # Package is NOT installed on the connected device; look for similar packages
@@ -622,8 +655,8 @@ class AppiumExecutorService:
                     last_part = pkg.split(".")[-1].lower()
                     brand_part = pkg.split(".")[2].lower() if len(pkg.split(".")) > 2 else ""
                     pkgs_out = subprocess.run(
-                        f"adb {dev_arg} shell pm list packages",
-                        shell=True, capture_output=True, text=True, timeout=5
+                        [*adb_cmd, "shell", "pm", "list", "packages"],
+                        shell=False, capture_output=True, text=True, timeout=5
                     )
                     if pkgs_out.returncode == 0:
                         candidates = [
@@ -642,8 +675,8 @@ class AppiumExecutorService:
 
             # Try standard resolve-activity first
             res = subprocess.run(
-                f"adb {dev_arg} shell cmd package resolve-activity --brief {pkg}",
-                shell=True, capture_output=True, text=True, timeout=5
+                [*adb_cmd, "shell", "cmd", "package", "resolve-activity", "--brief", pkg],
+                shell=False, capture_output=True, text=True, timeout=5
             )
             if res.returncode == 0:
                 lines = [l.strip() for l in res.stdout.splitlines() if l.strip() and "/" in l]
@@ -652,8 +685,8 @@ class AppiumExecutorService:
 
             # Fallback: inspect dumpsys package for MAIN/LAUNCHER activity or MainActivity
             dump = subprocess.run(
-                f"adb {dev_arg} shell dumpsys package {pkg}",
-                shell=True, capture_output=True, text=True, timeout=6
+                [*adb_cmd, "shell", "dumpsys", "package", pkg],
+                shell=False, capture_output=True, text=True, timeout=6
             )
             if dump.returncode == 0 and dump.stdout:
                 m = re.search(rf"{re.escape(pkg)}/([A-Za-z0-9_.$]+)", dump.stdout)

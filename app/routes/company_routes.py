@@ -29,6 +29,8 @@ def update_company_settings(
     current_user: UserDB = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    if current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Acesso restrito a administradores.")
     if not current_user.company_id:
         raise HTTPException(status_code=400, detail="User does not belong to a company")
         

@@ -35,7 +35,7 @@ def test_dashboard_summary(client, db_session):
     assert response.status_code == 200
     data = response.json()
     assert data["total_executions"] == 3
-    assert data["total_errors"] == 1
+    assert data["total_failures"] == 1
     assert data["success_rate"] == 66.67
 
 def test_dashboard_errors(client, db_session):
@@ -94,15 +94,15 @@ def test_dashboard_today_filter(client, db_session):
     assert res_summary.status_code == 200
     data_summary = res_summary.json()
     assert data_summary["total_executions"] == 3
-    assert data_summary["total_errors"] == 1
+    assert data_summary["total_failures"] == 1
 
     # Daily with days=today
-    res_day-stats = client.get("/app-data/day-stats?days=today", headers=headers)
-    assert res_day-stats.status_code == 200
-    data_day-stats = res_day-stats.json()
-    assert len(data_day-stats) >= 1
+    res_day_stats = client.get("/app-data/day-stats?days=today", headers=headers)
+    assert res_day_stats.status_code == 200
+    data_day_stats = res_day_stats.json()
+    assert len(data_day_stats) >= 1
     today_str = datetime.now(timezone.utc).strftime('%Y-%m-%d')
-    assert any(d["date"] == today_str and d["total"] == 3 for d in data_day-stats)
+    assert any(d["date"] == today_str and d["total"] == 3 for d in data_day_stats)
 
     # Failures with days=today
     res_errors = client.get("/app-data/errors?days=today", headers=headers)

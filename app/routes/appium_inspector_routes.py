@@ -138,15 +138,10 @@ def ai_autocorrect_step(session_id: str, payload: dict, db: Session = Depends(ge
 @router.websocket("/session/ws/{session_id}")
 async def mobile_websocket_endpoint(websocket: WebSocket, session_id: str, token: Optional[str] = Query(None)):
     """WebSocket live frame stream & JSON-RPC endpoint matching web_inspector_routes."""
-    if token:
-        try:
-            payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-            if not payload.get("sub"):
-                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-                return
-        except JWTError:
-            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-            return
+    from app.auth import authenticate_ws_token
+    if authenticate_ws_token(token) is None:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
 
     await websocket.accept()
     stop_event = asyncio.Event()

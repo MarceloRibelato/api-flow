@@ -222,12 +222,27 @@ async def stream_performance_stats(
 
 
 
+import re
+from app.models.performance_models import PerformanceTestResult
+
+_SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_\-]+$")
+
+
+def _assert_job_access(db: Session, job_id: str, current_user: UserDB) -> None:
+    if not job_id or not _SAFE_JOB_ID_RE.fullmatch(job_id):
+        raise HTTPException(status_code=400, detail="Invalid job_id format.")
+    result = db.query(PerformanceTestResult).filter(PerformanceTestResult.id == job_id).first()
+    if result and result.company_id and current_user.company_id and result.company_id != current_user.company_id:
+        raise HTTPException(status_code=403, detail="Acesso negado ao teste de performance de outra empresa.")
+
+
 @router.post("/{job_id}/stop")
 def stop_performance_test(
     job_id: str,
     db: Session = Depends(get_db),
     current_user: UserDB = Depends(get_current_user)
 ):
+    _assert_job_access(db, job_id, current_user)
     stopped = PerformanceService.stop_load_test(db, job_id)
     if not stopped:
         # It might have already finished or not started yet
@@ -240,6 +255,7 @@ def delete_performance_test(
     db: Session = Depends(get_db),
     current_user: UserDB = Depends(get_current_user)
 ):
+    _assert_job_access(db, job_id, current_user)
     deleted = PerformanceService.delete_test_result(db, job_id, current_user.company_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Performance test not found")
@@ -251,6 +267,7 @@ def get_performance_diagnostic(
     db: Session = Depends(get_db),
     current_user: UserDB = Depends(get_current_user)
 ):
+    _assert_job_access(db, job_id, current_user)
     from app.services.analysis_service import AnalysisService
     diagnostic = AnalysisService.analyze_performance_test(db, job_id, current_user.id)
     return {"diagnostic": diagnostic}
@@ -263,18 +280,24 @@ def export_detailed_csv(
 ):
     import os
     from fastapi.responses import FileResponse
-    
-    base_reports_dir = "/app/data/reports" if os.path.exists("/app") else os.path.abspath("data/reports")
-    shared_csv_path = os.path.join(base_reports_dir, f"{job_id}_detailed.csv")
-    tmp_csv_path = f"/tmp/{job_id}_detailed.csv"
-    
+
+    _assert_job_access(db, job_id, current_user)
+
+    base_reports_dir = os.path.realpath("/app/data/reports" if os.path.exists("/app") else os.path.abspath("data/reports"))
+    tmp_dir = os.path.realpath("/tmp")
+    shared_csv_path = os.path.realpath(os.path.join(base_reports_dir, f"{job_id}_detailed.csv"))
+    tmp_csv_path = os.path.realpath(os.path.join(tmp_dir, f"{job_id}_detailed.csv"))
+
+    if not shared_csv_path.startswith(base_reports_dir + os.sep) or not tmp_csv_path.startswith(tmp_dir + os.sep):
+        raise HTTPException(status_code=400, detail="Invalid report path.")
+
     csv_path = shared_csv_path if os.path.exists(shared_csv_path) else tmp_csv_path
     if not os.path.exists(csv_path):
         raise HTTPException(status_code=404, detail="Detailed CSV not found for this job ID. Wait for the test to finish or run a new one.")
-        
+
     return FileResponse(
-        path=csv_path, 
-        media_type="text/csv", 
+        path=csv_path,
+        media_type="text/csv",
         filename=f"Relatorio_Detalhado_{job_id}.csv"
     )
 
@@ -285,6 +308,8 @@ def get_performance_comparison_diagnostic(
     db: Session = Depends(get_db),
     current_user: UserDB = Depends(get_current_user)
 ):
+    _assert_job_access(db, job_id_1, current_user)
+    _assert_job_access(db, job_id_2, current_user)
     from app.services.analysis_service import AnalysisService
     diagnostic = AnalysisService.analyze_performance_comparison(db, job_id_1, job_id_2, current_user.id)
     return {"diagnostic": diagnostic}

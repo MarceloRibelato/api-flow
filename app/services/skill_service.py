@@ -141,11 +141,17 @@ def _robust_json_parse(text: str) -> Any:
 
 class SkillService:
     SKILLS_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "skills")
+    _SKILL_ID_RE = re.compile(r"^[A-Za-z0-9_\-]+$")
 
     @staticmethod
     def get_skill_definition(skill_id: str) -> Dict[str, Any]:
-        """Loads a skill definition from its JSON file."""
-        path = os.path.join(SkillService.SKILLS_DIR, f"{skill_id}.json")
+        """Loads a skill definition from its JSON file safely (no path traversal)."""
+        if not skill_id or not SkillService._SKILL_ID_RE.fullmatch(skill_id):
+            raise ValueError(f"Invalid skill identifier: {skill_id!r}")
+        skills_root = os.path.realpath(SkillService.SKILLS_DIR)
+        path = os.path.realpath(os.path.join(skills_root, f"{skill_id}.json"))
+        if not path.startswith(skills_root + os.sep):
+            raise ValueError(f"Invalid skill path traversal attempt: {skill_id!r}")
         if not os.path.exists(path):
             raise FileNotFoundError(f"Skill '{skill_id}' not found.")
         

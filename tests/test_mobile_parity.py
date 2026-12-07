@@ -561,7 +561,7 @@ def test_flow_executor_conditional_if_else_runs_only_matching_branch():
         executed_steps = []
 
         class FakePlaywright:
-            def __init__(self, headless=True):
+            def __init__(self, headless=True, **kwargs):
                 self.schedule_id = None
                 self.project_id = None
 
@@ -645,7 +645,7 @@ def test_flow_executor_loop_repeat_count_runs_body_n_times_then_done():
     executed = []
 
     class FakePlaywright:
-        def __init__(self, headless=True):
+        def __init__(self, headless=True, **kwargs):
             self.schedule_id = None
             self.project_id = None
 
@@ -732,7 +732,7 @@ def test_flow_executor_try_catch_runs_catch_branch_on_error_and_recovers():
     executed = []
 
     class FakePlaywright:
-        def __init__(self, headless=True):
+        def __init__(self, headless=True, **kwargs):
             self.schedule_id = None
             self.project_id = None
 

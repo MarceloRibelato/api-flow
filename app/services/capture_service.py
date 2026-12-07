@@ -6,7 +6,7 @@ from app.database import SessionLocal
 
 class CaptureService:
     @staticmethod
-    def ingest_captured_requests(db: Session, requests: list, project_id: int = None): # Modified signature
+    def ingest_captured_requests(db: Session, requests: list, project_id: int = None, company_id: int = None): # Modified signature
         """
         Receives a list of raw requests from the Chrome Extension 
         and converts them into a new Flow, grouping API calls by Page URL (Node).
@@ -16,10 +16,16 @@ class CaptureService:
 
         # db = SessionLocal() # Removed
         try:
-            # Auto-assign to first project if none provided (Visibility Fallback)
+            # Auto-assign to first project in the caller's company if none provided (Visibility Fallback)
             if not project_id:
                 from app.models.feature_models import FeatureModel
-                first_project = db.query(FeatureModel).first()
+                from app.models.product_models import ProductModel
+                feat_q = db.query(FeatureModel)
+                if company_id is not None:
+                    feat_q = feat_q.join(ProductModel, FeatureModel.product_id == ProductModel.id).filter(
+                        ProductModel.company_id == company_id
+                    )
+                first_project = feat_q.first()
                 if first_project:
                     project_id = first_project.id
                     print(f"⚠️ No project_id provided. Auto-assigning to Project {project_id} ({first_project.name})")
@@ -201,7 +207,7 @@ class CaptureService:
             pass # Removed db.close()
 
     @staticmethod
-    def get_hierarchy(db: Session): # Modified signature
+    def get_hierarchy(db: Session, company_id: int = None): # Modified signature
         """
         Returns a list of Products with their Features
         Structure: [{id, name, features: [{id, name}]}]
@@ -210,7 +216,10 @@ class CaptureService:
         try:
             from app.models.product_models import ProductModel
             from app.models.feature_models import FeatureModel # Added import
-            products = db.query(ProductModel).all()
+            prod_q = db.query(ProductModel)
+            if company_id is not None:
+                prod_q = prod_q.filter(ProductModel.company_id == company_id)
+            products = prod_q.all()
             result = []
             for prod in products:
                 features = []

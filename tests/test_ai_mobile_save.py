@@ -230,19 +230,24 @@ def test_save_generated_flow_e2e_steps_normalization_and_inheritance(client, db_
     child_card = loaded["cardData"][new_node["id"]]
     steps = child_card["e2eSteps"]
 
-    assert len(steps) == 2
+    assert len(steps) == 3
 
-    # Step 1: type was 'action' with action 'type', inherited selector from parent step_p1
-    assert steps[0]["type"] == "type"
+    # Step 0: auto-injected focus tap inheriting real parent selectors
+    assert steps[0]["type"] == "tap"
     assert steps[0]["properties"]["android_selector"] == "~input_bomba"
     assert steps[0]["properties"]["selector"] == "~input_bomba"
     assert steps[0]["properties"]["ios_selector"] == "input_bomba_ios"
-    assert steps[0]["properties"]["value"] == "9999"
 
-    # Step 2: type was 'action' with action 'tap', had its own android_selector
-    assert steps[1]["type"] == "tap"
-    assert steps[1]["properties"]["android_selector"] == "~btn_confirmar"
-    assert steps[1]["properties"]["selector"] == "~btn_confirmar"
-    assert "btn_confirmar" in steps[1]["name"]
+    # Step 1: type was 'action' with action 'type', inherited selectors from parent step_p1
+    assert steps[1]["type"] == "type"
+    assert steps[1]["properties"]["android_selector"] == "~input_bomba"
+    assert steps[1]["properties"]["selector"] == "~input_bomba"
+    assert steps[1]["properties"]["ios_selector"] == "input_bomba_ios"
+    assert steps[1]["properties"]["value"] == "9999"
+
+    # Step 2: reconstructed final assertion grounded in real parent selector
+    assert steps[2]["type"] == "assert"
+    assert steps[2]["properties"]["android_selector"] == "~input_bomba"
+    assert steps[2]["properties"]["selector"] == "~input_bomba"
 
 

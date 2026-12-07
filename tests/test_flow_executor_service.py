@@ -53,21 +53,17 @@ def test_sanitize_url_for_docker_rule_b():
     result2 = FlowExecutorService.sanitize_url_for_docker(url2)
     assert result2 == "http://127.0.0.1:8000/api"
 
-@patch("app.services.variable_service.VariableService.get_all")
-@patch("app.services.environment_service.EnvironmentService.get_by_project")
-def test_get_merged_variables(mock_get_envs, mock_get_vars, db_session):
-    # Setup global vars
-    g_var = Variable(name="GLOBAL", value="1")
-    # Setup env vars
-    e_var = Variable(name="ENV", value="2")
-    
-    # First call is global, second is env specific
-    mock_get_vars.side_effect = [[g_var], [e_var]]
-    
+def test_get_merged_variables(db_session):
+    g_var = Variable(name="GLOBAL", value="1", project_id=1, environment_id=None)
+    e_var = Variable(name="ENV", value="2", project_id=1, environment_id=10)
+    db_session.add_all([g_var, e_var])
+    db_session.commit()
+
     result = FlowExecutorService.get_merged_variables(db_session, 1, 10)
     assert "GLOBAL" in result
     assert "ENV" in result
     assert result["GLOBAL"]["value"] == "1"
+    assert result["ENV"]["value"] == "2"
 
 @patch("app.services.feature_service.FeatureService.get_by_id")
 @patch("app.services.flow_service.FlowService.list_by_project")
