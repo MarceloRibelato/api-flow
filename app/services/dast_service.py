@@ -96,7 +96,11 @@ def _normalize_origin(url: str) -> Optional[str]:
         parsed = urlparse(raw)
         if not parsed.scheme or not parsed.netloc:
             return None
-        origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+        scheme = parsed.scheme.lower()
+        netloc = parsed.netloc.lower()
+        if (scheme == "http" and netloc.endswith(":80")) or (scheme == "https" and netloc.endswith(":443")):
+            netloc = netloc.rsplit(":", 1)[0]
+        origin = f"{scheme}://{netloc}"
         if is_internal_protected_url(origin) or is_blocked_domain(origin) or is_dast_excluded_third_party(origin):
             return None
         return origin
@@ -265,14 +269,27 @@ class DastService:
             active_count = int(rc.scard(active_key) or 0)
             if active_count <= 1:
                 cfg = _get_zap_settings()
-                resp = requests.get(
-                    f"{cfg['api_url']}/JSON/core/action/deleteAllAlerts/",
-                    params={"apikey": cfg["api_key"]},
-                    timeout=5.0,
-                )
-                resp.raise_for_status()
+                try:
+                    resp = requests.get(
+                        f"{cfg['api_url']}/JSON/core/action/newSession/",
+                        params={
+                            "name": f"flow_sched_{schedule_id}_{int(time.time())}",
+                            "overwrite": "true",
+                            "apikey": cfg["api_key"],
+                        },
+                        timeout=10.0,
+                    )
+                    resp.raise_for_status()
+                except Exception as new_sess_err:
+                    logger.warning(f"🛡️ [DAST] ZAP newSession failed for schedule {schedule_id}, falling back to deleteAllAlerts: {new_sess_err}")
+                    resp = requests.get(
+                        f"{cfg['api_url']}/JSON/core/action/deleteAllAlerts/",
+                        params={"apikey": cfg["api_key"]},
+                        timeout=5.0,
+                    )
+                    resp.raise_for_status()
                 rc.set(f"dast_session_cleared:{schedule_id}", "1", ex=3600)
-                logger.info(f"🛡️ [DAST] Cleared previous ZAP alerts for isolated session (schedule {schedule_id})")
+                logger.info(f"🛡️ [DAST] Started clean isolated ZAP session for schedule {schedule_id}")
                 return True
             logger.info(f"🛡️ [DAST] Skipping ZAP deleteAllAlerts: {active_count} concurrent DAST scans active")
             return False
@@ -340,6 +357,7 @@ class DastService:
                 f"dast_auth:{schedule_id}",
                 f"dast_session_cleared:{schedule_id}",
                 f"dast_progress:{schedule_id}",
+                f"dast_targets:{schedule_id}",
             )
         except Exception as err:
             logger.debug(f"🛡️ [DAST] Session release warning for schedule {schedule_id}: {err}")
@@ -531,6 +549,7 @@ class DastService:
         wait_limit = max_wait_seconds if max_wait_seconds is not None else cfg["passive_wait"]
         deadline = time.time() + max(1, wait_limit)
         remaining = 0
+        consecutive_zero = 0
 
         while True:
             try:
@@ -543,7 +562,11 @@ class DastService:
                 data = resp.json() if resp.content else {}
                 remaining = int(data.get("recordsToScan", 0) or 0)
                 if remaining <= 0:
-                    return 0
+                    consecutive_zero += 1
+                    if consecutive_zero >= 2:
+                        return 0
+                else:
+                    consecutive_zero = 0
             except Exception as err:
                 logger.warning(f"🛡️ [DAST] Passive scan status check failed: {err}")
                 return remaining
@@ -551,7 +574,7 @@ class DastService:
             if time.time() >= deadline:
                 logger.warning(f"🛡️ [DAST] Passive scan wait reached {wait_limit}s limit ({remaining} records left).")
                 return remaining
-            time.sleep(1.0)
+            time.sleep(0.5 if remaining <= 0 else 1.0)
 
     @staticmethod
     def run_active_scan(target_url: str, max_wait_seconds: int = None, schedule_id: int = None) -> Dict[str, Any]:

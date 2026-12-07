@@ -150,40 +150,30 @@ class FlowExecutorService:
             HistoryModel = ApiExecutionHistory
 
         current_session_retry_count = 0
-        if schedule_id:
-            from sqlalchemy import func
-            max_retry = db.query(func.max(HistoryModel.retry_count)).filter(HistoryModel.schedule_id == schedule_id).scalar()
-            hist_count = db.query(func.count(HistoryModel.id)).filter(HistoryModel.schedule_id == schedule_id).scalar()
-            if hist_count and hist_count > 0:
-                current_session_retry_count = (max_retry or 0) + 1
-        if current_session_retry_count == 0 and failed_item_ids:
+        existing_batch_id = None
+        if failed_item_ids:
             clean_ids = [int(x) for x in failed_item_ids if str(x).isdigit()]
-            if clean_ids:
+            if schedule_id:
+                from sqlalchemy import func
+                max_retry = db.query(func.max(HistoryModel.retry_count)).filter(HistoryModel.schedule_id == schedule_id).scalar()
+                hist_count = db.query(func.count(HistoryModel.id)).filter(HistoryModel.schedule_id == schedule_id).scalar()
+                if hist_count and hist_count > 0:
+                    current_session_retry_count = (max_retry or 0) + 1
+                first_hist = db.query(HistoryModel.batch_id).filter(HistoryModel.schedule_id == schedule_id).order_by(HistoryModel.id.desc()).first()
+                if first_hist and first_hist[0]:
+                    existing_batch_id = first_hist[0]
+            if (current_session_retry_count == 0 or not existing_batch_id) and clean_ids:
                 from sqlalchemy import func
                 for HM in (MobileExecutionHistory, WebExecutionHistory, ApiExecutionHistory):
-                    max_r = db.query(func.max(HM.retry_count)).filter(HM.id.in_(clean_ids)).scalar()
-                    if max_r is not None:
-                        current_session_retry_count = (max_r or 0) + 1
-                        break
-
-        existing_batch_id = None
-        if schedule_id:
-            first_hist = db.query(HistoryModel.batch_id).filter(HistoryModel.schedule_id == schedule_id).order_by(HistoryModel.id.desc()).first()
-            if first_hist and first_hist[0]:
-                existing_batch_id = first_hist[0]
-        elif failed_item_ids:
-            clean_ids = []
-            for item in failed_item_ids:
-                try:
-                    clean_ids.append(int(item))
-                except (ValueError, TypeError):
-                    pass
-            if clean_ids:
-                first_hist = None
-                for HM in (MobileExecutionHistory, WebExecutionHistory, ApiExecutionHistory):
-                    first_hist = db.query(HM.batch_id).filter(HM.id.in_(clean_ids)).first()
-                    if first_hist and first_hist[0]:
-                        existing_batch_id = first_hist[0]
+                    if current_session_retry_count == 0:
+                        max_r = db.query(func.max(HM.retry_count)).filter(HM.id.in_(clean_ids)).scalar()
+                        if max_r is not None:
+                            current_session_retry_count = (max_r or 0) + 1
+                    if not existing_batch_id:
+                        first_hist = db.query(HM.batch_id).filter(HM.id.in_(clean_ids)).first()
+                        if first_hist and first_hist[0]:
+                            existing_batch_id = first_hist[0]
+                    if current_session_retry_count > 0 and existing_batch_id:
                         break
 
         if _base_batch_id:

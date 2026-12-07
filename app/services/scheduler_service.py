@@ -185,6 +185,21 @@ def execute_job_logic(schedule_id: int, failed_item_ids: list = None):
     session = None
     dast_session_active = False
     dast_session_cleared = False
+    exec_lock_client = None
+    exec_lock_key = f"sched_exec_lock:{schedule_id}" if not failed_item_ids else None
+    exec_lock_acquired = False
+    if exec_lock_key:
+        try:
+            import redis as _redis
+            from app.config import settings as _settings
+            exec_lock_client = _redis.from_url(_settings.REDIS_URL, decode_responses=True)
+            exec_lock_acquired = bool(exec_lock_client.set(exec_lock_key, "1", nx=True, ex=3600))
+            if not exec_lock_acquired:
+                logger.warning(f"Skipping duplicate concurrent execution for schedule {schedule_id} (lock active)")
+                db.close()
+                return
+        except Exception as lock_err:
+            logger.debug(f"Schedule execution lock unavailable for {schedule_id} (continuing): {lock_err}")
     try:
         schedule = db.query(ScheduleModel).filter(ScheduleModel.id == schedule_id).first()
         if not schedule:
@@ -579,6 +594,12 @@ def execute_job_logic(schedule_id: int, failed_item_ids: list = None):
                 db.rollback()
 
     finally:
+        if exec_lock_acquired and exec_lock_client and exec_lock_key:
+            try:
+                exec_lock_client.delete(exec_lock_key)
+            except Exception:
+                pass
+
         if dast_session_active:
             try:
                 from app.services.dast_service import DastService

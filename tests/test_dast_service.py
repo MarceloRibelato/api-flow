@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from app.services.dast_service import DastService, compute_effective_step_timeout
+from app.services.dast_service import DastService, _normalize_origin, compute_effective_step_timeout
 from app.services.url_utils import (
     is_blocked_domain,
     is_dast_excluded_third_party,
@@ -150,10 +150,17 @@ class TestDastService(unittest.TestCase):
 
         rc.scard.return_value = 1
         self.assertTrue(DastService.prepare_session(101))
-        self.assertTrue(any("deleteAllAlerts" in str(c.args[0]) for c in mock_get.call_args_list))
+        self.assertTrue(any("newSession" in str(c.args[0]) for c in mock_get.call_args_list))
         rc.set.assert_called_with("dast_session_cleared:101", "1", ex=3600)
 
+        # Fallback to deleteAllAlerts when newSession fails
         mock_get.reset_mock()
+        mock_get.side_effect = [RuntimeError("session error"), ok_resp]
+        self.assertTrue(DastService.prepare_session(103))
+        self.assertTrue(any("deleteAllAlerts" in str(c.args[0]) for c in mock_get.call_args_list))
+
+        mock_get.reset_mock()
+        mock_get.side_effect = None
         rc.scard.return_value = 2
         self.assertFalse(DastService.prepare_session(102))
         self.assertFalse(mock_get.called)
@@ -579,3 +586,46 @@ class TestDastService(unittest.TestCase):
         self.assertIn("and_", content)
         self.assertIn("or_", content)
         self.assertIn("ModelClass.project_id == int(flow_id)", content)
+
+    def test_normalize_origin_strips_default_ports(self):
+        self.assertEqual(_normalize_origin("http://flow-frontend:80/api"), "http://flow-frontend")
+        self.assertEqual(_normalize_origin("https://example.com:443/v1"), "https://example.com")
+        self.assertEqual(_normalize_origin("http://backend:8000/auth/login"), "http://backend:8000")
+
+    @patch("app.services.dast_service.time.sleep", return_value=None)
+    @patch("app.services.dast_service.requests.get")
+    def test_wait_passive_scan_requires_two_consecutive_zero_reads(self, mock_get, _mock_sleep):
+        r0 = MagicMock()
+        r0.content = b'{"recordsToScan":"0"}'
+        r0.json.return_value = {"recordsToScan": "0"}
+        r2 = MagicMock()
+        r2.content = b'{"recordsToScan":"2"}'
+        r2.json.return_value = {"recordsToScan": "2"}
+        r0_b = MagicMock()
+        r0_b.content = b'{"recordsToScan":"0"}'
+        r0_b.json.return_value = {"recordsToScan": "0"}
+        r0_c = MagicMock()
+        r0_c.content = b'{"recordsToScan":"0"}'
+        r0_c.json.return_value = {"recordsToScan": "0"}
+        for r in (r0, r2, r0_b, r0_c):
+            r.raise_for_status.return_value = None
+
+        mock_get.side_effect = [r0, r2, r0_b, r0_c]
+        remaining = DastService.wait_passive_scan(max_wait_seconds=10)
+        self.assertEqual(remaining, 0)
+        self.assertEqual(mock_get.call_count, 4)
+
+    def test_flow_executor_only_reuses_batch_id_on_explicit_retry(self):
+        flow_exec_path = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "app", "services", "flow_executor_service.py")
+        )
+        with open(flow_exec_path, "r", encoding="utf-8") as fh:
+            content = fh.read()
+        self.assertIn("if failed_item_ids:", content)
+        start = content.index("current_session_retry_count = 0")
+        end = content.index("if _base_batch_id:")
+        block = content[start:end]
+        # Verify both existing_batch_id and current_session_retry_count lookups stay strictly inside `if failed_item_ids:`
+        self.assertIn("if failed_item_ids:", block)
+        self.assertGreater(block.index("existing_batch_id = first_hist[0]"), block.index("if failed_item_ids:"))
+        self.assertGreater(block.index("current_session_retry_count = (max_retry or 0) + 1"), block.index("if failed_item_ids:"))
