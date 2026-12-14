@@ -53,6 +53,22 @@ class AppiumExecutorService:
         self._is_recording = False
         self._is_first_step = True
         self._acquired_device_info = None
+        self._variables = {}
+        self._db = None
+        self._product_id = None
+        self._env_id = None
+
+    def set_variable_context(self, variables: dict = None, db=None, product_id: int = None, env_id: int = None):
+        if variables is not None:
+            self._variables = {
+                (str(k).strip().upper() if isinstance(k, str) else k): v
+                for k, v in variables.items()
+            }
+        if db is not None:
+            self._db = db
+        if product_id is not None:
+            self._product_id = product_id
+        self._env_id = env_id
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -703,14 +719,25 @@ class AppiumExecutorService:
         props = dict(step_data.get('properties', {}) or {})
         max_attempts = max(1, int(props.get('retries', 0) or 0) + 1)
 
-        # Resolve {{VAR}} across common mobile step properties when variables are configured
-        variables = getattr(self, '_variables', None) or {}
-        if variables:
+        # Merge persistent session variables with any step-level override
+        if not hasattr(self, '_variables') or self._variables is None:
+            self._variables = {}
+        step_vars = step_data.get('variables') if isinstance(step_data, dict) else None
+        if isinstance(step_vars, dict) and step_vars:
+            for k, v in step_vars.items():
+                norm_k = str(k).strip().upper() if isinstance(k, str) else k
+                if norm_k not in self._variables:
+                    self._variables[norm_k] = v
+
+        step_type = step_data.get('type')
+        skip_keys = {'extracts', 'extractions', 'variable', 'variable_name', 'target_variable', 'var_name'}
+        if step_type in ('extract', 'extract_text', 'getText', 'getAttribute'):
+            skip_keys.add('value')
+
+        if self._variables:
             try:
-                from app.services.variable_resolver import replace_vars
-                for key in ('selector', 'android_selector', 'ios_selector', 'target_text', 'target_label', 'value', 'url'):
-                    if isinstance(props.get(key), str) and '{{' in props[key]:
-                        props[key] = replace_vars(props[key], variables)
+                from app.services.variable_resolver import replace_vars_in_data
+                props = replace_vars_in_data(props, self._variables, skip_keys=skip_keys)
                 step_data = {**step_data, 'properties': props}
             except Exception as var_err:
                 logger.warning(f"📱 Variable interpolation warning: {var_err}")
@@ -729,12 +756,127 @@ class AppiumExecutorService:
             last_result['retry_count'] = max_attempts - 1
         return last_result
 
+    def _execute_api_step_sync(self, step_data: dict, props: dict, db=None) -> dict:
+        import httpx
+        from app.services.flow_executor_service import FlowExecutorService
+        from app.services.variable_resolver import replace_vars, replace_vars_in_data
+        from app.services.assertion_engine import evaluate_all_assertions
+        from app.services.extraction_engine import process_extractions
+        from app.services.url_utils import is_internal_protected_url
+
+        variables = getattr(self, '_variables', None) or {}
+        method = str(props.get('method') or step_data.get('method') or 'GET').strip().upper()
+        raw_url = str(props.get('url') or step_data.get('url') or '').strip()
+        url = replace_vars(raw_url, variables)
+        if is_internal_protected_url(url):
+            raise PermissionError(f"Blocked internal infrastructure URL: {url}")
+        url = FlowExecutorService.sanitize_url_for_docker(url)
+        if not url:
+            raise ValueError("API URL is empty.")
+
+        def _parse_json_list(val):
+            if isinstance(val, str):
+                try:
+                    parsed = json.loads(val)
+                    return parsed if isinstance(parsed, list) else []
+                except Exception:
+                    return []
+            return val if isinstance(val, list) else []
+
+        raw_headers = _parse_json_list(props.get('headers') if props.get('headers') is not None else step_data.get('headers'))
+        headers = {}
+        for h in raw_headers:
+            if isinstance(h, dict) and h.get('key'):
+                headers[replace_vars(str(h['key']), variables)] = replace_vars(str(h.get('value', '')), variables)
+
+        raw_params = _parse_json_list(props.get('params') if props.get('params') is not None else step_data.get('params'))
+        params = {}
+        for p in raw_params:
+            if isinstance(p, dict) and p.get('key'):
+                params[replace_vars(str(p['key']), variables)] = replace_vars(str(p.get('value', '')), variables)
+
+        raw_body = props.get('body') if props.get('body') is not None else step_data.get('body', '')
+        if isinstance(raw_body, (dict, list)):
+            body_content = json.dumps(replace_vars_in_data(raw_body, variables))
+        elif isinstance(raw_body, str) and raw_body:
+            body_content = replace_vars(raw_body, variables)
+        else:
+            body_content = ""
+
+        timeout_ms = int(props.get('timeout') or step_data.get('timeout') or 30000)
+        timeout_sec = max(1.0, timeout_ms / 1000.0)
+        verify_ssl = bool(props.get('verifySSL', props.get('verify_ssl', False)))
+
+        start_t = time.time()
+        with httpx.Client(timeout=timeout_sec, verify=verify_ssl, follow_redirects=True) as client:
+            req_kwargs = {"headers": headers, "params": params}
+            if body_content and method not in ('GET', 'HEAD'):
+                if isinstance(raw_body, (dict, list)) or body_content.strip().startswith(('{', '[')):
+                    try:
+                        req_kwargs["json"] = json.loads(body_content)
+                    except Exception:
+                        req_kwargs["content"] = body_content
+                else:
+                    req_kwargs["content"] = body_content
+            resp = client.request(method, url, **req_kwargs)
+        duration_ms = int((time.time() - start_t) * 1000)
+
+        resp_headers = dict(resp.headers)
+        try:
+            resp_json = resp.json()
+        except Exception:
+            resp_json = None
+
+        raw_assertions = _parse_json_list(props.get('assertions') if props.get('assertions') is not None else step_data.get('assertions'))
+        resolved_assertions = replace_vars_in_data(raw_assertions, variables) if raw_assertions else []
+        assertion_results, assertions_passed = (
+            evaluate_all_assertions(resolved_assertions, resp.status_code, resp_headers, resp_json, resp.text, duration_ms)
+            if resolved_assertions else ([], True)
+        )
+        has_status_assertion = any(
+            (a.get('source') or a.get('type') or '').lower() in ('statuscode', 'status', 'status_code')
+            for a in resolved_assertions if isinstance(a, dict)
+        )
+        failed = (bool(resolved_assertions) and not assertions_passed) or (resp.status_code >= 400 and not (has_status_assertion and assertions_passed))
+
+        raw_extracts = _parse_json_list(props.get('extracts') if props.get('extracts') is not None else step_data.get('extracts'))
+        extracted = {}
+        if raw_extracts and not failed:
+            extracted = process_extractions(
+                raw_extracts,
+                resp_headers,
+                resp_json,
+                self._variables,
+                db=db or self._db,
+                product_id=self._product_id,
+                env_id=self._env_id,
+                resp_status=resp.status_code,
+                resp_text=resp.text,
+            )
+
+        return {
+            "status": (400 if resp.status_code < 400 else resp.status_code) if failed else (200 if resp.status_code >= 400 else resp.status_code),
+            "reason": "OK" if not failed else "Failed",
+            "text": f"{method} {url} -> {resp.status_code}",
+            "duration": duration_ms,
+            "extracted": extracted,
+            "api_result": {
+                "status": resp.status_code,
+                "headers": resp_headers,
+                "body": resp_json if resp_json is not None else resp.text,
+                "duration": duration_ms,
+                "assertions": assertion_results,
+                "assertions_passed": assertions_passed,
+                "extracted": extracted,
+            },
+        }
+
     def _execute_step_sync_once(self, step_data: dict, capture_screenshot: bool = False, db=None, user_id=None) -> dict:
         """Executa uma tentativa única de passo nativo no Appium/Cloud."""
         self._last_strategy_used = 'standard'
         self._last_healed_selector = None
         step_type = step_data.get('type')
-        props = step_data.get('properties', {})
+        props = step_data.get('properties', {}) or {}
         step_name = step_data.get('name', step_type)
 
         step_warning = None
@@ -742,6 +884,83 @@ class AppiumExecutorService:
         logger.info(f"📱 [{self._provider or 'appium'}] Executing step: {step_type} — {step_name}")
 
         try:
+            if not hasattr(self, '_variables') or self._variables is None:
+                self._variables = {}
+
+            # Non-driver steps (API requests, variable generation, DB, MQ)
+            if step_type in ('api_request', 'api_call'):
+                return self._execute_api_step_sync(step_data, props, db=db)
+
+            if step_type == 'generate_variable':
+                from app.services.variable_resolver import _generate_faker_value
+                from app.services.extraction_engine import persist_extracted_vars
+
+                raw_var = props.get('variable') or props.get('variable_name') or props.get('target_variable') or props.get('var_name') or props.get('name') or ''
+                var_name = str(raw_var).strip().upper()
+                if not var_name:
+                    raise Exception("Nome da variável não informado para generate_variable.")
+
+                faker_type = props.get('faker_type') or props.get('fakerType') or props.get('generator')
+                faker_opts = props.get('faker_options') or props.get('fakerOptions') or {}
+                if faker_type:
+                    generated = str(_generate_faker_value(faker_type, faker_opts))
+                elif props.get('value') not in (None, ''):
+                    generated = str(props.get('value'))
+                else:
+                    generated = str(uuid.uuid4())
+
+                self._variables[var_name] = generated
+                persist_extracted_vars({var_name: generated}, db=db or self._db, product_id=self._product_id, env_id=self._env_id)
+                return {
+                    "status": 200,
+                    "reason": "OK",
+                    "text": f"Generated variable {var_name}={generated}",
+                    "extracted_value": generated,
+                    "extracted": {var_name: generated},
+                }
+
+            if step_type in ('db_query', 'database', 'sql_query'):
+                from app.services.database_executor_service import DatabaseExecutorService
+                from app.services.extraction_engine import persist_extracted_vars
+
+                db_res = DatabaseExecutorService.execute_db_step(step_data, self._variables)
+                extracted = {}
+                for k, v in (db_res.get('extracted') or {}).items():
+                    nk = str(k).strip().upper()
+                    if nk and v is not None:
+                        s_val = json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
+                        self._variables[nk] = s_val
+                        extracted[nk] = s_val
+                if extracted:
+                    persist_extracted_vars(extracted, db=db or self._db, product_id=self._product_id, env_id=self._env_id)
+                return {
+                    "status": db_res.get('status', 200),
+                    "reason": db_res.get('reason', 'OK'),
+                    "text": db_res.get('error') or db_res.get('text', ''),
+                    "extracted": extracted,
+                }
+
+            if step_type in ('message_queue', 'queue'):
+                from app.services.queue_executor_service import QueueExecutorService
+                from app.services.extraction_engine import persist_extracted_vars
+
+                mq_res = QueueExecutorService.execute_queue_step(step_data, self._variables)
+                extracted = {}
+                for k, v in (mq_res.get('extracted') or {}).items():
+                    nk = str(k).strip().upper()
+                    if nk and v is not None:
+                        s_val = json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
+                        self._variables[nk] = s_val
+                        extracted[nk] = s_val
+                if extracted:
+                    persist_extracted_vars(extracted, db=db or self._db, product_id=self._product_id, env_id=self._env_id)
+                return {
+                    "status": mq_res.get('status', 200),
+                    "reason": "OK" if mq_res.get('status') == 200 else "MQ Error",
+                    "text": str(mq_res.get('error') or mq_res.get('message') or ''),
+                    "extracted": extracted,
+                }
+
             # Log current screen state for debugging physical device mismatches
             if not self._driver:
                 logger.warning("📱 No active Appium driver — step cannot be executed.")
@@ -1017,9 +1236,7 @@ class AppiumExecutorService:
             elif step_type == 'type':
                 selector = self._get_platform_selector(props, allow_value_fallback=False)
                 raw_value = str(props.get('value', ''))
-                
-                # Resolve variables ({{BOMBA_ID}}, {{env.BOMBA_CODE}}, Faker, etc.)
-                variables = step_data.get('variables', {}) if isinstance(step_data, dict) else {}
+                variables = getattr(self, '_variables', None) or (step_data.get('variables', {}) if isinstance(step_data, dict) else {})
                 try:
                     from app.services.variable_resolver import replace_vars
                     value = replace_vars(raw_value, variables)
@@ -1611,39 +1828,41 @@ class AppiumExecutorService:
                 except Exception:
                     logger.warning("Face ID simulation not supported on this driver.")
 
-            elif step_type == 'wait':
-                ms = int(props.get('value', 1000) or 1000)
-                time.sleep(ms / 1000.0)
-                logger.info(f"⏳ [Appium] Paused execution for {ms}ms")
-                return {
-                    "status": 200,
-                    "reason": "OK",
-                    "text": f"Aguardou {ms}ms",
-                    "duration": ms
-                }
+            elif step_type in ('getText', 'extract', 'extract_text'):
+                from app.services.extraction_engine import persist_extracted_vars
 
-            elif step_type == 'getText':
                 selector = self._get_platform_selector(props, allow_value_fallback=False)
                 timeout = int(props.get('timeout', 5000))
                 el = self._find_element(selector, timeout_ms=timeout, step_data=step_data)
                 if not el:
-                    raise Exception(f"Element not found for getText: {selector}")
-                extracted = el.text or el.get_attribute("content-desc") or el.get_attribute("label") or ""
-                var_name = (props.get('variable') or props.get('value') or '').strip()
+                    raise Exception(f"Element not found for {step_type}: {selector}")
+                extracted = el.text or el.get_attribute("content-desc") or el.get_attribute("label") or el.get_attribute("value") or ""
+                var_name = (
+                    props.get('variable')
+                    or props.get('variable_name')
+                    or props.get('target_variable')
+                    or props.get('var_name')
+                    or props.get('value')
+                    or ''
+                ).strip().upper()
+                extracted_map = {}
                 if var_name:
-                    if not hasattr(self, '_variables') or self._variables is None:
-                        self._variables = {}
                     self._variables[var_name] = extracted
+                    extracted_map[var_name] = extracted
+                    persist_extracted_vars(extracted_map, db=db or self._db, product_id=self._product_id, env_id=self._env_id)
                 return {
                     "status": 200,
                     "reason": "OK",
                     "text": f"Extracted text: {extracted}",
                     "extracted_value": extracted,
+                    "extracted": extracted_map,
                     "healed_selector": getattr(self, '_last_healed_selector', None),
                     "strategy_used": getattr(self, '_last_strategy_used', 'standard'),
                 }
 
             elif step_type == 'getAttribute':
+                from app.services.extraction_engine import persist_extracted_vars
+
                 selector = self._get_platform_selector(props, allow_value_fallback=False)
                 attr_name = (props.get('attribute') or 'text').strip()
                 timeout = int(props.get('timeout', 5000))
@@ -1651,16 +1870,25 @@ class AppiumExecutorService:
                 if not el:
                     raise Exception(f"Element not found for getAttribute: {selector}")
                 extracted = el.get_attribute(attr_name) or ""
-                var_name = (props.get('variable') or props.get('value') or '').strip()
+                var_name = (
+                    props.get('variable')
+                    or props.get('variable_name')
+                    or props.get('target_variable')
+                    or props.get('var_name')
+                    or props.get('value')
+                    or ''
+                ).strip().upper()
+                extracted_map = {}
                 if var_name:
-                    if not hasattr(self, '_variables') or self._variables is None:
-                        self._variables = {}
                     self._variables[var_name] = extracted
+                    extracted_map[var_name] = extracted
+                    persist_extracted_vars(extracted_map, db=db or self._db, product_id=self._product_id, env_id=self._env_id)
                 return {
                     "status": 200,
                     "reason": "OK",
                     "text": f"Extracted {attr_name}: {extracted}",
                     "extracted_value": extracted,
+                    "extracted": extracted_map,
                     "healed_selector": getattr(self, '_last_healed_selector', None),
                     "strategy_used": getattr(self, '_last_strategy_used', 'standard'),
                 }
@@ -2272,7 +2500,10 @@ class AppiumExecutorService:
         cond_type = str(cond_cfg.get("conditionType") or "text_present").lower()
         target = str(cond_cfg.get("target") or "").strip()
         expected_value = str(cond_cfg.get("expectedValue") or "").strip()
-        timeout_ms = int(cond_cfg.get("timeoutMs") or 3000)
+        try:
+            timeout_ms = max(300, int(float(cond_cfg.get("timeoutMs") or 3000)))
+        except (ValueError, TypeError):
+            timeout_ms = 3000
         if not target:
             return False
 

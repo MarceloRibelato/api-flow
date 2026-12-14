@@ -350,6 +350,47 @@ class TestWebInspectorStepExecution(unittest.IsolatedAsyncioTestCase):
         finally:
             _active_sessions.pop("test-step-sess", None)
 
+    async def test_resize_session_restarts_cdp_screencast_and_returns_viewport_and_inline_image(self):
+        """resize_session updates viewport, restarts CDP screencast, and returns synchronized viewport + image_b64."""
+        import base64
+        from app.services.web_inspector_service import _active_sessions
+
+        mock_page = MagicMock()
+        mock_page.url = "https://example.com"
+        mock_page.viewport_size = {"width": 1800, "height": 920}
+        mock_page.set_viewport_size = AsyncMock()
+        mock_page.title = AsyncMock(return_value="Example")
+        mock_page.screenshot = AsyncMock(return_value=b"resized-jpeg-bytes")
+        mock_page.evaluate = AsyncMock(return_value={
+            "tree": [{"id": "lws-0", "tagName": "BUTTON", "bounds": {"x": 100, "y": 50, "width": 80, "height": 32}}],
+            "caret": None,
+            "viewport": {"width": 1800, "height": 920},
+        })
+
+        mock_cdp = MagicMock()
+        mock_cdp.send = AsyncMock()
+
+        _active_sessions["test-resize-sess"] = {
+            "page": mock_page,
+            "cdp_client": mock_cdp,
+            "requests": [],
+            "last_accessed": 0,
+        }
+
+        try:
+            res, img_bytes = await _WebInspectorServiceImpl.resize_session("test-resize-sess", 1800, 920)
+            mock_page.set_viewport_size.assert_awaited_once_with({"width": 1800, "height": 920})
+            self.assertEqual(mock_cdp.send.await_count, 2)
+            mock_cdp.send.assert_any_await("Page.stopScreencast")
+            mock_cdp.send.assert_any_await("Page.startScreencast", {"format": "jpeg", "quality": 60})
+            self.assertEqual(res["viewport"], {"width": 1800, "height": 920})
+            self.assertEqual(len(res["tree"]), 1)
+            self.assertFalse(res["has_binary_image"])
+            self.assertEqual(res["image_b64"], base64.b64encode(b"resized-jpeg-bytes").decode("utf-8"))
+            self.assertEqual(img_bytes, b"")
+        finally:
+            _active_sessions.pop("test-resize-sess", None)
+
 if __name__ == "__main__":
     unittest.main()
 

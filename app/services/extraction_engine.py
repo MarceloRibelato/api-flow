@@ -2,6 +2,7 @@
 Extraction Engine — Extracts values from API responses into variables.
 Extracted from flow_executor_service.py for modularity and testability.
 """
+import json
 import logging
 import re
 from typing import Any, Optional
@@ -39,37 +40,91 @@ def resolve_json_path(data: Any, path: str) -> Optional[Any]:
     return curr
 
 
-def extract_value(rule: dict, resp_headers: dict, resp_json: Any) -> tuple:
+def _serialize_extracted_value(val: Any) -> str:
+    if isinstance(val, (dict, list)):
+        return json.dumps(val, ensure_ascii=False)
+    return str(val)
+
+
+def extract_value(
+    rule: dict,
+    resp_headers: dict,
+    resp_json: Any,
+    resp_status: Optional[int] = None,
+    resp_text: Optional[str] = None,
+) -> tuple:
     """
     Extracts a value from the response based on an extraction rule.
     
-    Args:
-        rule: dict with keys 'source', 'property', 'variable'
-        resp_headers: response headers dict
-        resp_json: parsed response JSON (or None)
-    
-    Returns:
-        (variable_name: str, extracted_value: str | None)
+    Supports aliases for property/variable keys and header/body/status/text/regex sources.
+    Returns (variable_name: str, extracted_value: str | None).
     """
-    r_source = rule.get('source', 'body')
-    r_prop = rule.get('property', '')
-    r_var = rule.get('variable', '').strip().upper()
+    r_source = str(rule.get('source') or 'body').strip().lower()
+    raw_prop = rule.get('property')
+    if raw_prop in (None, ''):
+        raw_prop = rule.get('path') if rule.get('path') not in (None, '') else (rule.get('jsonPath') or rule.get('json_path') or '')
+    r_prop = str(raw_prop or '').strip()
+
+    raw_var = rule.get('variable') or rule.get('variable_name') or rule.get('target_variable') or rule.get('var_name') or ''
+    r_var = str(raw_var).strip().upper()
 
     val = None
-    if r_source == 'header':
+    headers_map = resp_headers or {}
+    if r_source in ('header', 'headers'):
         h_key = r_prop.lower()
-        val = next((v for k, v in resp_headers.items() if k.lower() == h_key), None)
-    elif r_source == 'body' and resp_json:
+        val = next((v for k, v in headers_map.items() if str(k).lower() == h_key), None)
+    elif r_source == 'body' and resp_json is not None:
         val = resolve_json_path(resp_json, r_prop)
+    elif r_source == 'status' and resp_status is not None:
+        val = resp_status
+    elif r_source == 'text' and resp_text is not None:
+        val = resp_text
+    elif r_source == 'regex' and resp_text is not None and r_prop:
+        match = re.search(r_prop, str(resp_text))
+        if match:
+            val = match.group(1) if match.groups() else match.group(0)
 
     if val is not None and r_var:
-        return r_var, str(val)
+        return r_var, _serialize_extracted_value(val)
     return r_var, None
+
+
+def persist_extracted_vars(
+    extracted: dict,
+    db=None,
+    product_id: Optional[int] = None,
+    env_id: Optional[int] = None,
+) -> None:
+    """Persists {VAR_NAME: val} into the environment/global variables table safely."""
+    if not extracted or db is None or product_id is None:
+        return
+    try:
+        from app.services.variable_service import VariableService
+        from app.schemas.variable_schemas import VariableCreate
+
+        for raw_name, raw_val in extracted.items():
+            var_name = str(raw_name or "").strip().upper()
+            if not var_name or raw_val is None:
+                continue
+            try:
+                new_var = VariableCreate(
+                    name=var_name,
+                    value=_serialize_extracted_value(raw_val),
+                    project_id=int(product_id),
+                    environment_id=env_id,
+                    type="extracted",
+                )
+                VariableService.create(db, new_var)
+            except Exception as db_err:
+                logger.warning(f"      ⚠️ Could not persist extracted var '{var_name}' to DB: {db_err}")
+    except Exception as outer_err:
+        logger.warning(f"      ⚠️ Failed persisting extracted vars batch: {outer_err}")
 
 
 def process_extractions(rules: list, resp_headers: dict, resp_json: Any,
                         variables_dict: dict, lock=None,
-                        db=None, product_id: int = None, env_id: int = None) -> dict:
+                        db=None, product_id: int = None, env_id: int = None,
+                        resp_status: Optional[int] = None, resp_text: Optional[str] = None) -> dict:
     """
     Processes a list of extraction rules against a response.
     
@@ -79,10 +134,15 @@ def process_extractions(rules: list, resp_headers: dict, resp_json: Any,
     Returns dict of newly extracted {var_name: var_value}.
     """
     extracted = {}
+    to_persist = {}
 
-    for rule in rules:
+    for rule in rules or []:
+        if not isinstance(rule, dict):
+            continue
         try:
-            var_name, var_value = extract_value(rule, resp_headers, resp_json)
+            var_name, var_value = extract_value(
+                rule, resp_headers, resp_json, resp_status=resp_status, resp_text=resp_text
+            )
             if var_value is not None and var_name:
                 if lock:
                     with lock:
@@ -93,20 +153,12 @@ def process_extractions(rules: list, resp_headers: dict, resp_json: Any,
                 extracted[var_name] = var_value
                 logger.info(f"      ✅ Extracted [{var_name}] = '{var_value}'")
 
-                # Persist to DB if context is available (env_id can be None for global variables)
-                if db is not None and product_id is not None:
-                    try:
-                        from app.services.variable_service import VariableService
-                        from app.schemas.variable_schemas import VariableCreate
-                        new_var = VariableCreate(
-                            name=var_name, value=var_value,
-                            project_id=product_id, environment_id=env_id,
-                            type="extracted"
-                        )
-                        VariableService.create(db, new_var)
-                    except Exception as db_err:
-                        logger.warning(f"      ⚠️ Could not persist extracted var to DB: {db_err}")
+                if rule.get('save_to_env', True) is not False:
+                    to_persist[var_name] = var_value
         except Exception as ee:
             logger.error(f"        ❌ Extraction Error: {ee}")
+
+    if to_persist and db is not None and product_id is not None:
+        persist_extracted_vars(to_persist, db=db, product_id=product_id, env_id=env_id)
 
     return extracted

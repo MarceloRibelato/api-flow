@@ -9,11 +9,15 @@ class AssertionRule(BaseModel):
     target: Any = Field(..., description="Valor esperado para a validação", json_schema_extra={"example": 200})
 
 class ExtractionRule(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     source: str = Field(..., description="Origem do dado a extrair (body, header, status)", json_schema_extra={"example": "body"})
     property: Optional[str] = Field(None, description="Caminho do campo para extração", json_schema_extra={"example": "data.token"})
     variable: str = Field(..., description="Nome da variável onde o valor será salvo", json_schema_extra={"example": "AUTH_TOKEN"})
 
 class ApiCallSchema(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     id: str = Field(..., description="ID único da requisição no card", json_schema_extra={"example": "step-1"})
     name: Optional[str] = Field("Nova Requisição", description="Nome amigável da requisição")
     method: str = Field(..., description="Método HTTP", json_schema_extra={"example": "POST"})
@@ -157,9 +161,12 @@ class FlowCreateSchema(BaseModel):
     name: str = Field(..., description="Nome do fluxo")
 
 class TestDbSchema(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     connectionString: str = Field(..., description="Connection string")
     query: str = Field(..., description="SQL Query")
     environmentId: Optional[int] = Field(None, description="ID do ambiente para variáveis")
+    projectId: Optional[int] = Field(None, description="ID do produto/projeto para variáveis")
     assertions: Optional[List[Dict[str, Any]]] = []
     extracts: Optional[List[Dict[str, Any]]] = []
 

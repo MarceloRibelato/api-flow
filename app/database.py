@@ -1,4 +1,4 @@
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from app.config import settings
@@ -104,3 +104,21 @@ def ensure_history_partitions(target_engine=None) -> None:
             ).scalar()
             if is_partitioned:
                 conn.execute(text(f"CREATE TABLE IF NOT EXISTS {tbl}_default PARTITION OF {tbl} DEFAULT;"))
+
+
+def ensure_flow_edge_columns(target_engine=None) -> None:
+    """
+    Ensures the flow_edges table has the source_handle column on both
+    PostgreSQL and SQLite databases without requiring manual intervention.
+    """
+    eng = target_engine or engine
+    if not eng:
+        return
+
+    with eng.begin() as conn:
+        inspector = inspect(conn)
+        if not inspector.has_table("flow_edges"):
+            return
+        existing_cols = {col["name"] for col in inspector.get_columns("flow_edges")}
+        if "source_handle" not in existing_cols:
+            conn.execute(text("ALTER TABLE flow_edges ADD COLUMN source_handle VARCHAR(50)"))

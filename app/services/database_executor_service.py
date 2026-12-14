@@ -159,7 +159,8 @@ class DatabaseExecutorService:
             
             for ext in extracts_raw:
                 if not isinstance(ext, dict): continue
-                var_name = ext.get('variable') or ext.get('var_name')
+                raw_var_name = ext.get('variable') or ext.get('variable_name') or ext.get('target_variable') or ext.get('var_name') or ''
+                var_name = str(raw_var_name).strip().upper()
                 prop = ext.get('property') or ext.get('field') or ext.get('column')
                 source = ext.get('source') or 'column'
                 
@@ -176,10 +177,6 @@ class DatabaseExecutorService:
                     matched_key = next((k for k in first_row.keys() if k.lower() == str(prop).lower()), None)
                     if matched_key:
                         extracted_vars[var_name] = first_row[matched_key]
-                    else:
-                        extracted_vars[var_name] = None
-                else:
-                    extracted_vars[var_name] = None
 
             # --- Assertions ---
             assertion_results = []

@@ -13,6 +13,33 @@ def test_import_curl(client):
     assert any(h["key"] == "Authorization" and h["value"] == "Bearer test" for h in data["headers"])
     assert data["body"] == '{"id": 1}'
 
+def test_import_curl_with_comment_and_escaped_multiline_json(client):
+    curl_input = """# 4. Pré-cadastro do motorista no portal
+curl -X POST "https://hml.api.veloe.com.br/frota-proxy/auto/driver/drivers" \\
+-H "Authorization: Bearer $TOKEN" \\
+-H 'Content-Type: application/json' \\
+-H "contractee: $CONTRACTEE" \\
+-d "{
+\\"cpf\\": \\"$CPF\\",
+\\"rg\\": \\"${CPF:0:10}\\",
+\\"name\\": \\"Usuario Automacao -> $CPF\\",
+\\"status\\": \\"ACTIVE\\",
+\\"accountProfile\\": 17462,
+\\"accountProfileName\\": \\"Mot Básico\\"
+}" """
+    response = client.post("/import/curl", json={"curl": curl_input})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["method"] == "POST"
+    assert data["url"] == "https://hml.api.veloe.com.br/frota-proxy/auto/driver/drivers"
+    assert any(h["key"] == "Authorization" and h["value"] == "Bearer $TOKEN" for h in data["headers"])
+    assert any(h["key"] == "contractee" and h["value"] == "$CONTRACTEE" for h in data["headers"])
+    body_obj = json.loads(data["body"])
+    assert body_obj["name"] == "Usuario Automacao -> $CPF"
+    assert body_obj["rg"] == "${CPF:0:10}"
+    assert body_obj["accountProfileName"] == "Mot Básico"
+
+
 def test_import_postman(client):
     postman_collection = {
         "info": {"name": "Test Collection"},

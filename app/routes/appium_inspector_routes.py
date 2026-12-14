@@ -22,6 +22,8 @@ class SessionStartPayload(BaseModel):
     session_id: Optional[str] = None
     steps: Optional[List[Dict[str, Any]]] = None
     device_id: Optional[Union[int, str]] = None
+    environment_id: Optional[int] = None
+    variables: Optional[Dict[str, Any]] = None
 
 @router.post("/session/start")
 def start_inspector_session(product_id: int, payload: SessionStartPayload = None, session_id: Optional[str] = None, device_id: Optional[str] = None, db: Session = Depends(get_db), current_user: UserDB = Depends(get_current_user)):
@@ -34,7 +36,17 @@ def start_inspector_session(product_id: int, payload: SessionStartPayload = None
     resolved_dev_id = int(raw_dev_id) if (raw_dev_id is not None and str(raw_dev_id).isdigit()) else (str(raw_dev_id).strip() if raw_dev_id else None)
     try:
         steps = payload.steps if payload else None
-        snapshot = AppiumInspectorService.start_session(sid, db, product_id, steps=steps, device_id=resolved_dev_id)
+        env_id = payload.environment_id if payload else None
+        incoming_vars = payload.variables if payload else None
+        snapshot = AppiumInspectorService.start_session(
+            sid,
+            db,
+            product_id,
+            steps=steps,
+            device_id=resolved_dev_id,
+            environment_id=env_id,
+            variables=incoming_vars,
+        )
         return {"session_id": sid, **snapshot}
     except Exception as e:
         logger.error(f"Failed to start inspector session: {e}", exc_info=True)

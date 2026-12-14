@@ -632,6 +632,11 @@ class FlowService:
         # 4. Add Edges (Bulk Insert)
         edge_db_list = []
         for e in (data.edges or []):
+            raw_handle = getattr(e, "sourceHandle", None)
+            clean_handle = str(raw_handle).strip() if raw_handle is not None and str(raw_handle).strip() else None
+            edge_label = e.label
+            if clean_handle and clean_handle.lower() in ('true', 'false', 'loop', 'done', 'try', 'catch') and not edge_label:
+                edge_label = clean_handle.upper()
             edge_db_list.append(FlowEdgeDB(
                 flow_id=flow.id,
                 client_id=str(e.id),
@@ -639,7 +644,8 @@ class FlowService:
                 target=str(e.target),
                 type=e.type,
                 animated=e.animated,
-                label=e.label
+                label=edge_label,
+                source_handle=clean_handle,
             ))
         if edge_db_list:
             db.add_all(edge_db_list)
@@ -1165,14 +1171,38 @@ class FlowService:
             "data": n.data
         } for n in flow.flow_nodes]
 
-        edges = [{
-            "id": e.client_id,
-            "source": e.source,
-            "target": e.target,
-            "type": e.type,
-            "animated": e.animated,
-            "label": e.label
-        } for e in flow.flow_edges]
+        edges = []
+        for e in flow.flow_edges:
+            edge_obj = {
+                "id": e.client_id,
+                "source": e.source,
+                "target": e.target,
+                "type": e.type,
+                "animated": bool(e.animated) if e.animated is not None else True,
+                "label": e.label
+            }
+            s_handle = getattr(e, "source_handle", None)
+            if s_handle:
+                edge_obj["sourceHandle"] = s_handle
+            elif e.label:
+                src_type = node_type_map.get(e.source)
+                lbl_up = str(e.label).strip().upper()
+                if src_type == 'condition':
+                    if lbl_up in ('T', 'TRUE', 'SIM', 'VERDADEIRO', 'YES') or lbl_up.startswith(('TRUE', 'SIM', 'VERDADEIRO')):
+                        edge_obj["sourceHandle"] = "true"
+                    elif lbl_up in ('F', 'FALSE', 'NAO', 'NÃO', 'FALSO', 'NO', 'ELSE', 'SENAO', 'SENÃO') or lbl_up.startswith(('FALSE', 'NAO', 'NÃO', 'FALSO', 'ELSE', 'SENAO', 'SENÃO')):
+                        edge_obj["sourceHandle"] = "false"
+                elif src_type == 'loop':
+                    if lbl_up in ('L', 'LOOP') or lbl_up.startswith('LOOP'):
+                        edge_obj["sourceHandle"] = "loop"
+                    elif lbl_up in ('D', 'DONE') or lbl_up.startswith('DONE'):
+                        edge_obj["sourceHandle"] = "done"
+                elif src_type == 'try_catch':
+                    if lbl_up in ('T', 'TRY') or lbl_up.startswith('TRY'):
+                        edge_obj["sourceHandle"] = "try"
+                    elif lbl_up in ('E', 'CATCH', 'ERR') or lbl_up.startswith(('CATCH', 'ERR')):
+                        edge_obj["sourceHandle"] = "catch"
+            edges.append(edge_obj)
 
         cardData = {}
         for c in flow.flow_card_data:

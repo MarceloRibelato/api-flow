@@ -1414,22 +1414,80 @@ class PlaywrightExecutorService:
                             else:
                                 raise ValueError(f"Assertion failed: '{expected_value}' was found on page")
                             
-                elif step_type == 'getText':
+                elif step_type in ('getText', 'extract', 'extract_text'):
                     selector = properties.get('selector', '')
+                    var_name = (
+                        properties.get('variable')
+                        or properties.get('variable_name')
+                        or properties.get('target_variable')
+                        or properties.get('var_name')
+                        or properties.get('value')
+                        or ''
+                    ).strip().upper()
                     if selector:
-                        val = await target.locator(selector).first.inner_text(timeout=timeout)
+                        loc = target.locator(selector).first
+                        if step_type == 'getText':
+                            val = await loc.inner_text(timeout=timeout)
+                        else:
+                            await loc.wait_for(state="attached", timeout=timeout)
+                            tag = await loc.evaluate("el => el.tagName ? el.tagName.toLowerCase() : ''")
+                            if tag in ('input', 'textarea', 'select'):
+                                val = await loc.input_value(timeout=timeout)
+                            else:
+                                val = (await loc.inner_text(timeout=timeout)) or (await loc.text_content(timeout=timeout)) or ""
+                        val = str(val).strip()
                         step_result["text"] = val
+                        step_result["extracted_value"] = val
+                        if var_name:
+                            step_result["extracted"] = {var_name: val}
                     else:
-                        raise ValueError("Selector is missing for getText step")
+                        raise ValueError(f"Selector is missing for {step_type} step")
 
                 elif step_type == 'getAttribute':
                     selector = properties.get('selector', '')
                     attr = properties.get('attribute', 'value')
+                    var_name = (
+                        properties.get('variable')
+                        or properties.get('variable_name')
+                        or properties.get('target_variable')
+                        or properties.get('var_name')
+                        or properties.get('value')
+                        or ''
+                    ).strip().upper()
                     if selector:
                         val = await target.locator(selector).first.get_attribute(attr, timeout=timeout)
-                        step_result["text"] = val if val is not None else ""
+                        clean_val = val if val is not None else ""
+                        step_result["text"] = clean_val
+                        step_result["extracted_value"] = clean_val
+                        if var_name:
+                            step_result["extracted"] = {var_name: clean_val}
                     else:
                         raise ValueError("Selector is missing for getAttribute step")
+
+                elif step_type == 'generate_variable':
+                    import uuid as _uuid
+                    from app.services.variable_resolver import _generate_faker_value
+                    var_name = (
+                        properties.get('variable')
+                        or properties.get('variable_name')
+                        or properties.get('target_variable')
+                        or properties.get('var_name')
+                        or properties.get('name')
+                        or ''
+                    ).strip().upper()
+                    if not var_name:
+                        raise ValueError("Variable name is missing for generate_variable step")
+                    faker_type = properties.get('faker_type') or properties.get('fakerType') or properties.get('generator')
+                    faker_opts = properties.get('faker_options') or properties.get('fakerOptions') or {}
+                    if faker_type:
+                        gen_val = str(_generate_faker_value(faker_type, faker_opts))
+                    elif properties.get('value') not in (None, ''):
+                        gen_val = str(properties.get('value'))
+                    else:
+                        gen_val = str(_uuid.uuid4())
+                    step_result["text"] = f"Generated {var_name}={gen_val}"
+                    step_result["extracted_value"] = gen_val
+                    step_result["extracted"] = {var_name: gen_val}
 
                 elif step_type == 'refresh':
                     await self._page.reload(timeout=timeout)
@@ -1516,7 +1574,7 @@ class PlaywrightExecutorService:
 
                 else:
                     # Check if it's a known step but didn't match above logic
-                    known_types = ['browser', 'click', 'type', 'wait_selector', 'wait', 'hover', 'scroll', 'keypress', 'assert', 'getText', 'getAttribute', 'refresh', 'screenshot', 'switch_tab', 'switch_frame', 'a11y']
+                    known_types = ['browser', 'click', 'type', 'wait_selector', 'wait', 'hover', 'scroll', 'keypress', 'assert', 'getText', 'getAttribute', 'extract', 'extract_text', 'generate_variable', 'refresh', 'screenshot', 'switch_tab', 'switch_frame', 'a11y']
                     if step_type not in known_types:
                         step_result["status"] = 400
                         step_result["reason"] = "Unsupported Action"
@@ -1721,7 +1779,10 @@ class PlaywrightExecutorService:
         cond_type = str(cond_cfg.get("conditionType") or "text_present").lower()
         target = str(cond_cfg.get("target") or "").strip()
         expected_value = str(cond_cfg.get("expectedValue") or "").strip()
-        timeout_ms = int(cond_cfg.get("timeoutMs") or 3000)
+        try:
+            timeout_ms = max(300, int(float(cond_cfg.get("timeoutMs") or 3000)))
+        except (ValueError, TypeError):
+            timeout_ms = 3000
         if not target:
             return False
 

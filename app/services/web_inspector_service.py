@@ -316,7 +316,7 @@ const results = [];
                     }
                 }
 
-                return { tree, caret };
+                return { tree, caret, viewport: { width: window.innerWidth, height: window.innerHeight } };
 };"""
 
 class _WebInspectorServiceImpl:
@@ -402,7 +402,17 @@ class _WebInspectorServiceImpl:
         return _shared_browser
 
     @classmethod
-    async def start_session(cls, session_id: str, initial_url: str = None, steps: list = None, user_id: Optional[int] = None) -> dict:
+    async def start_session(
+        cls,
+        session_id: str,
+        initial_url: str = None,
+        steps: list = None,
+        user_id: Optional[int] = None,
+        db=None,
+        product_id: Optional[int] = None,
+        environment_id: Optional[int] = None,
+        variables: Optional[dict] = None,
+    ) -> dict:
         """Starts a persistent playwright browser session using an isolated context from the shared browser."""
         try:
             from app.config import settings
@@ -410,14 +420,39 @@ class _WebInspectorServiceImpl:
         except Exception:
             allow_local = True
 
-        # SSRF Protection: Validate initial URL and any pre-existing navigation steps
+        # Load and merge variables for server-side replay interpolation
+        persist_project_id = product_id
+        merged_vars = {}
+        try:
+            from app.services.flow_executor_service import FlowExecutorService
+            from app.models.flow_models import Environment
+
+            if environment_id is not None and db is not None:
+                env_obj = db.query(Environment).filter(Environment.id == environment_id).first()
+                if env_obj and env_obj.project_id:
+                    persist_project_id = env_obj.project_id
+            if db is not None and product_id is not None:
+                merged_vars = FlowExecutorService.get_merged_variables(db, product_id, environment_id)
+        except Exception as var_err:
+            logger.warning(f"🌐 [WebInspector] Variable load warning: {var_err}")
+
+        if isinstance(variables, dict):
+            for k, v in variables.items():
+                norm_k = str(k).strip().upper()
+                if norm_k:
+                    merged_vars[norm_k] = v
+
+        # SSRF Protection: Validate initial URL and any pre-existing navigation steps (after resolving {{VAR}})
+        from app.services.variable_resolver import replace_vars
         if initial_url:
+            initial_url = replace_vars(initial_url, merged_vars) if merged_vars else initial_url
             _validate_url(initial_url, allow_local=allow_local)
         for s in (steps or []):
             if s.get("type") in ("navigate", "browser"):
-                step_url = s.get("properties", {}).get("url") or s.get("properties", {}).get("value")
+                step_url = (s.get("properties") or {}).get("url") or (s.get("properties") or {}).get("value")
                 if step_url:
-                    _validate_url(step_url, allow_local=allow_local)
+                    resolved_step_url = replace_vars(step_url, merged_vars) if merged_vars else step_url
+                    _validate_url(resolved_step_url, allow_local=allow_local)
 
         global _shared_browser
         existing_session_healthy = False
@@ -469,7 +504,12 @@ class _WebInspectorServiceImpl:
                     "requests": [],
                     "created_at": time.time(),
                     "last_accessed": time.time(),
-                    "user_id": user_id
+                    "user_id": user_id,
+                    "product_id": product_id,
+                    "persist_project_id": persist_project_id,
+                    "environment_id": environment_id,
+                    "variables": merged_vars,
+                    "extracted": {},
                 }
 
             # Failsafe stealth: Handle various library versions and module vs function ambiguity
@@ -539,7 +579,7 @@ class _WebInspectorServiceImpl:
                         # Use skip_tree=True and return_snapshot=False for intermediate steps to speed up execution
                         is_last = (i == len(steps) - 1)
                         # Intermediate steps use 0.5s settle time, last one uses 1.5s for full hydration
-                        await cls.interact(session_id, step, skip_tree=not is_last, settle_time=0.5 if not is_last else 1.5, return_snapshot=is_last)
+                        await cls.interact(session_id, step, skip_tree=not is_last, settle_time=0.5 if not is_last else 1.5, return_snapshot=is_last, db=db)
                     except Exception as step_err:
                         failed_step_index = i
                         failed_step_error = str(step_err).split('\n')[0]  # first line only
@@ -570,6 +610,8 @@ class _WebInspectorServiceImpl:
             if failed_step_index is not None:
                 result["failed_step_index"] = failed_step_index
                 result["failed_step_error"] = failed_step_error
+            if session_id in _active_sessions and _active_sessions[session_id].get("extracted"):
+                result["extracted"] = dict(_active_sessions[session_id]["extracted"])
             logger.info(f"🌐 [WebInspector] Snapshot captured for {session_id}, type: {type(result)}")
             return result, image_bytes
 
@@ -671,7 +713,7 @@ class _WebInspectorServiceImpl:
             logger.warning(f"Error intercepting request: {e}")
 
     @classmethod
-    async def get_snapshot(cls, session_id: str, skip_tree: bool = False) -> dict:
+    async def get_snapshot(cls, session_id: str, skip_tree: bool = False, force_screenshot: bool = False) -> dict:
         """Takes a screenshot and extracts the interactive DOM tree."""
         session = _active_sessions.get(session_id)
         if not session:
@@ -679,12 +721,15 @@ class _WebInspectorServiceImpl:
 
         session["last_accessed"] = time.time()
         page: Page = session["page"]
+        raw_vp = getattr(page, "viewport_size", None)
+        vp = raw_vp if isinstance(raw_vp, dict) and raw_vp.get("width") and raw_vp.get("height") else {"width": 1280, "height": 720}
         try:
-            logger.info(f"🌐 [WebInspector] Taking snapshot for {session_id} (skip_tree={skip_tree})...")
+            logger.info(f"🌐 [WebInspector] Taking snapshot for {session_id} (skip_tree={skip_tree}, force_screenshot={force_screenshot})...")
+            has_cdp = "cdp_client" in session
             # 1. Screenshot
             try:
-                # Bypass manual screenshot if CDP Screencast is active
-                if "cdp_client" in session:
+                # Bypass manual screenshot only if CDP Screencast is active and force_screenshot is False
+                if has_cdp and not force_screenshot:
                     screenshot_bytes = b""
                 else:
                     screenshot_bytes = await page.screenshot(timeout=20000, full_page=False, type="jpeg", quality=60)
@@ -692,37 +737,55 @@ class _WebInspectorServiceImpl:
                 logger.warning(f"🌐 [WebInspector] Screenshot failed for {session_id}: {ss_err}")
                 screenshot_bytes = b""
 
+            inline_image_b64 = None
+            out_bytes = screenshot_bytes
+            if force_screenshot and has_cdp and screenshot_bytes:
+                import base64
+                inline_image_b64 = base64.b64encode(screenshot_bytes).decode("utf-8")
+                out_bytes = b""
+
             if skip_tree:
-                return {
-                    "has_binary_image": bool(screenshot_bytes),
+                payload = {
+                    "has_binary_image": bool(out_bytes),
+                    "viewport": {"width": vp["width"], "height": vp["height"]},
                     "url": page.url,
                     "title": await page.title()
-                }, screenshot_bytes
+                }
+                if inline_image_b64 is not None:
+                    payload["image_b64"] = inline_image_b64
+                return payload, out_bytes
 
             # 2. Extract Interactive Elements
             logger.info(f"🌐 [WebInspector] Extracting DOM tree...")
             eval_res = await page.evaluate("window.__getQAFlowSnapshot()")
+            eval_res = eval_res if isinstance(eval_res, dict) else {}
 
             # Extract and clear captured requests
             captured_requests = session.get("requests", []).copy()
             session["requests"] = []
 
+            resolved_viewport = eval_res.get("viewport") or {"width": vp["width"], "height": vp["height"]}
+
             # Return unified result
-            return {
-                "has_binary_image": bool(screenshot_bytes),
+            payload = {
+                "has_binary_image": bool(out_bytes),
                 "tree": eval_res.get("tree", []),
                 "caret": eval_res.get("caret"),
+                "viewport": resolved_viewport,
                 "url": page.url,
                 "title": await page.title(),
                 "captured_requests": captured_requests
-            }, screenshot_bytes
+            }
+            if inline_image_b64 is not None:
+                payload["image_b64"] = inline_image_b64
+            return payload, out_bytes
         except Exception as e:
             logger.error(f"🌐 [WebInspector] Snapshot failed: {e}")
             raise e
 
     @classmethod
     async def resize_session(cls, session_id: str, width: int, height: int) -> dict:
-        """Resizes the browser viewport and returns a fresh snapshot."""
+        """Resizes the browser viewport and returns a fresh synchronized snapshot."""
         session = _active_sessions.get(session_id)
         if not session:
             raise ValueError(f"Session {session_id} not found.")
@@ -731,15 +794,22 @@ class _WebInspectorServiceImpl:
         try:
             logger.info(f"🌐 [WebInspector] Resizing session {session_id} to {width}x{height}...")
             await page.set_viewport_size({"width": width, "height": height})
+            if "cdp_client" in session:
+                client = session["cdp_client"]
+                try:
+                    await client.send("Page.stopScreencast")
+                    await client.send("Page.startScreencast", {"format": "jpeg", "quality": 60})
+                except Exception as cdp_err:
+                    logger.warning(f"🌐 [WebInspector] Failed to restart CDP screencast after resize: {cdp_err}")
             # Give the browser a moment to reflow the layout
             await asyncio.sleep(0.3)
-            return await cls.get_snapshot(session_id)
+            return await cls.get_snapshot(session_id, force_screenshot=True)
         except Exception as e:
             logger.error(f"🌐 [WebInspector] Resize failed: {e}")
             raise e
 
     @classmethod
-    async def interact(cls, session_id: str, action: dict, skip_tree: bool = False, settle_time: float = 1.5, return_snapshot: bool = True) -> dict:
+    async def interact(cls, session_id: str, action: dict, skip_tree: bool = False, settle_time: float = 1.5, return_snapshot: bool = True, db=None) -> dict:
         """Executes a web action and returns new state."""
         session = _active_sessions.get(session_id)
         if not session:
@@ -748,8 +818,48 @@ class _WebInspectorServiceImpl:
         session["last_accessed"] = time.time()
         page: Page = session["page"]
         action_type = action.get("type")
-        props = action.get("properties", {})
+
+        session_vars = session.setdefault("variables", {})
+        if isinstance(action.get("variables"), dict) and action["variables"]:
+            for k, v in action["variables"].items():
+                nk = str(k).strip().upper()
+                if nk:
+                    session_vars[nk] = v
+
+        raw_props = dict(action.get("properties") or {})
+        skip_keys = {'extracts', 'extractions', 'variable', 'variable_name', 'target_variable', 'var_name'}
+        if action_type in ('extract', 'extract_text', 'getText', 'getAttribute'):
+            skip_keys.add('value')
+
+        from app.services.variable_resolver import replace_vars_in_data, replace_vars, _generate_faker_value
+        from app.services.extraction_engine import persist_extracted_vars, process_extractions
+        props = replace_vars_in_data(raw_props, session_vars, skip_keys=skip_keys) if session_vars else raw_props
         selector = props.get("selector")
+
+        def _persist_session_extracted(extracted_map: dict):
+            if not extracted_map:
+                return
+            for ek, ev in extracted_map.items():
+                session_vars[ek] = ev
+                session.setdefault("extracted", {})[ek] = ev
+            persist_pid = session.get("persist_project_id") or session.get("product_id")
+            if persist_pid is None:
+                return
+            if db is not None:
+                persist_extracted_vars(extracted_map, db=db, product_id=persist_pid, env_id=session.get("environment_id"))
+            else:
+                try:
+                    from app.database import SessionLocal
+                    local_db = SessionLocal()
+                    try:
+                        persist_extracted_vars(extracted_map, db=local_db, product_id=persist_pid, env_id=session.get("environment_id"))
+                    finally:
+                        local_db.close()
+                except Exception as db_fallback_err:
+                    logger.warning(f"🌐 [WebInspector] DB fallback persist failed: {db_fallback_err}")
+
+        step_extracted = {}
+        api_result_payload = None
 
         try:
             await ensure_ephemeral_observer(page)
@@ -964,11 +1074,158 @@ class _WebInspectorServiceImpl:
                 ms = int(props.get("value") or 1000)
                 await asyncio.sleep(min(ms / 1000.0, 10.0))
 
-            elif action_type == "extract":
+            elif action_type in ("extract", "extract_text", "getText", "getAttribute"):
+                var_name = (
+                    props.get("variable")
+                    or props.get("variable_name")
+                    or props.get("target_variable")
+                    or props.get("var_name")
+                    or props.get("value")
+                    or ""
+                ).strip().upper()
+                extracted_val = None
                 if selector:
                     locator = page.locator(selector).first
                     await locator.wait_for(state="attached", timeout=10000)
+                    if action_type == "getAttribute":
+                        attr_name = (props.get("attribute") or "value").strip()
+                        extracted_val = await locator.get_attribute(attr_name, timeout=8000)
+                    else:
+                        tag_name = await locator.evaluate("el => el.tagName ? el.tagName.toLowerCase() : ''")
+                        if tag_name in ("input", "textarea", "select"):
+                            extracted_val = await locator.input_value(timeout=8000)
+                        else:
+                            extracted_val = (await locator.inner_text(timeout=8000)) or (await locator.text_content(timeout=8000)) or ""
+                if extracted_val is not None and var_name:
+                    step_extracted[var_name] = str(extracted_val).strip()
+                    _persist_session_extracted(step_extracted)
+                    session["last_interact_extracted"] = step_extracted
                 await asyncio.sleep(0.1)
+
+            elif action_type == "generate_variable":
+                import uuid as _uuid
+                var_name = (
+                    props.get("variable")
+                    or props.get("variable_name")
+                    or props.get("target_variable")
+                    or props.get("var_name")
+                    or props.get("name")
+                    or ""
+                ).strip().upper()
+                if not var_name:
+                    raise ValueError("Nome da variável não informado para generate_variable.")
+                faker_type = props.get("faker_type") or props.get("fakerType") or props.get("generator")
+                faker_opts = props.get("faker_options") or props.get("fakerOptions") or {}
+                if faker_type:
+                    gen_val = str(_generate_faker_value(faker_type, faker_opts))
+                elif props.get("value") not in (None, ""):
+                    gen_val = str(props.get("value"))
+                else:
+                    gen_val = str(_uuid.uuid4())
+                step_extracted[var_name] = gen_val
+                _persist_session_extracted(step_extracted)
+                session["last_interact_extracted"] = step_extracted
+
+            elif action_type in ("api_request", "api_call"):
+                import httpx
+                from app.services.flow_executor_service import FlowExecutorService
+                from app.services.assertion_engine import evaluate_all_assertions
+                from app.services.url_utils import is_internal_protected_url
+
+                def _parse_json_list(val):
+                    if isinstance(val, str):
+                        try:
+                            parsed = json.loads(val)
+                            return parsed if isinstance(parsed, list) else []
+                        except Exception:
+                            return []
+                    return val if isinstance(val, list) else []
+
+                method = str(props.get("method") or action.get("method") or "GET").strip().upper()
+                url = replace_vars(str(props.get("url") or action.get("url") or "").strip(), session_vars)
+                if is_internal_protected_url(url):
+                    raise PermissionError(f"Blocked internal infrastructure URL: {url}")
+                url = FlowExecutorService.sanitize_url_for_docker(url)
+                if not url:
+                    raise ValueError("URL da chamada de API está vazia.")
+
+                headers = {
+                    replace_vars(str(h["key"]), session_vars): replace_vars(str(h.get("value", "")), session_vars)
+                    for h in _parse_json_list(props.get("headers") if props.get("headers") is not None else action.get("headers"))
+                    if isinstance(h, dict) and h.get("key")
+                }
+                params = {
+                    replace_vars(str(p["key"]), session_vars): replace_vars(str(p.get("value", "")), session_vars)
+                    for p in _parse_json_list(props.get("params") if props.get("params") is not None else action.get("params"))
+                    if isinstance(p, dict) and p.get("key")
+                }
+                raw_body = props.get("body") if props.get("body") is not None else action.get("body", "")
+                if isinstance(raw_body, (dict, list)):
+                    body_content = json.dumps(replace_vars_in_data(raw_body, session_vars))
+                elif isinstance(raw_body, str) and raw_body:
+                    body_content = replace_vars(raw_body, session_vars)
+                else:
+                    body_content = ""
+
+                timeout_ms = int(props.get("timeout") or action.get("timeout") or 30000)
+                verify_ssl = bool(props.get("verifySSL", props.get("verify_ssl", False)))
+
+                start_t = time.time()
+                async with httpx.AsyncClient(timeout=max(1.0, timeout_ms / 1000.0), verify=verify_ssl, follow_redirects=True) as client:
+                    req_kwargs = {"headers": headers, "params": params}
+                    if body_content and method not in ("GET", "HEAD"):
+                        if isinstance(raw_body, (dict, list)) or body_content.strip().startswith(("{", "[")):
+                            try:
+                                req_kwargs["json"] = json.loads(body_content)
+                            except Exception:
+                                req_kwargs["content"] = body_content
+                        else:
+                            req_kwargs["content"] = body_content
+                    resp = await client.request(method, url, **req_kwargs)
+                duration_ms = int((time.time() - start_t) * 1000)
+
+                resp_headers = dict(resp.headers)
+                try:
+                    resp_json = resp.json()
+                except Exception:
+                    resp_json = None
+
+                raw_assertions = _parse_json_list(props.get("assertions") if props.get("assertions") is not None else action.get("assertions"))
+                resolved_assertions = replace_vars_in_data(raw_assertions, session_vars) if raw_assertions else []
+                assertion_results, assertions_passed = (
+                    evaluate_all_assertions(resolved_assertions, resp.status_code, resp_headers, resp_json, resp.text, duration_ms)
+                    if resolved_assertions else ([], True)
+                )
+                has_status_assert = any(
+                    (a.get("source") or a.get("type") or "").lower() in ("statuscode", "status", "status_code")
+                    for a in resolved_assertions if isinstance(a, dict)
+                )
+                failed = (bool(resolved_assertions) and not assertions_passed) or (resp.status_code >= 400 and not (has_status_assert and assertions_passed))
+                if failed:
+                    raise RuntimeError(f"API {method} {url} falhou (status {resp.status_code})")
+
+                raw_extracts = _parse_json_list(props.get("extracts") if props.get("extracts") is not None else action.get("extracts"))
+                if raw_extracts:
+                    extracted_from_api = process_extractions(
+                        raw_extracts,
+                        resp_headers,
+                        resp_json,
+                        session_vars,
+                        resp_status=resp.status_code,
+                        resp_text=resp.text,
+                    )
+                    if extracted_from_api:
+                        step_extracted.update(extracted_from_api)
+                        _persist_session_extracted(extracted_from_api)
+                        session["last_interact_extracted"] = extracted_from_api
+                api_result_payload = {
+                    "status": resp.status_code,
+                    "headers": resp_headers,
+                    "body": resp_json if resp_json is not None else resp.text,
+                    "duration": duration_ms,
+                    "assertions": assertion_results,
+                    "extracted": step_extracted,
+                }
 
             elif action_type == "wait_selector":
                 sel = selector or props.get("selector")
@@ -1123,7 +1380,12 @@ class _WebInspectorServiceImpl:
 
             # Return fresh state
             if not return_snapshot:
-                return {"success": True}, b""
+                out = {"success": True}
+                if step_extracted:
+                    out["extracted"] = step_extracted
+                if api_result_payload:
+                    out["api_result"] = api_result_payload
+                return out, b""
                 
             # Wait for SPA animations/routing to settle before capturing the new DOM tree
             await asyncio.sleep(0.5)
@@ -1132,6 +1394,11 @@ class _WebInspectorServiceImpl:
             last_selectors = session.pop("last_selectors", None)
             if last_selectors:
                 res["auto_selectors"] = last_selectors
+            last_extracted = session.pop("last_interact_extracted", None) or step_extracted
+            if last_extracted:
+                res["extracted"] = last_extracted
+            if api_result_payload:
+                res["api_result"] = api_result_payload
             return res, image_bytes
         except Exception as e:
             logger.error(f"🌐 [WebInspector] Interaction failed: {e}")

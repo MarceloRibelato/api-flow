@@ -58,6 +58,7 @@ class ScheduleOut(BaseModel):
     dast_enabled: Optional[bool] = False
     dast_mode: Optional[str] = 'passive'
     dast_live_status: Optional[Dict[str, Any]] = None
+    active_node_ids: Optional[List[str]] = None
     
     model_config = ConfigDict(from_attributes=True)
 
@@ -165,8 +166,17 @@ def get_schedule(schedule_id: int, db: Session = Depends(get_db), current_user: 
             schedule.dast_live_status = DastService.get_live_status(schedule_id)
         except Exception:
             schedule.dast_live_status = None
+        if schedule.dast_live_status and schedule.dast_live_status.get("phase"):
+            schedule.active_node_ids = []
+        else:
+            try:
+                from app.services.flow_executor_service import FlowExecutorService
+                schedule.active_node_ids = FlowExecutorService.get_active_nodes(schedule_id)
+            except Exception:
+                schedule.active_node_ids = []
     else:
         schedule.dast_live_status = None
+        schedule.active_node_ids = []
     return schedule
 
 @router.delete("/{schedule_id}")

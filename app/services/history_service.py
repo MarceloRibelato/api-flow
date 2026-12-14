@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime, time, timedelta, timezone
 from typing import Optional, Union
 
-from sqlalchemy import and_, distinct, func, case, or_
+from sqlalchemy import and_, distinct, func, case, not_, or_
 from sqlalchemy.orm import Session
 
 from app.models.api_test_history_models import (
@@ -183,13 +183,13 @@ class HistoryService:
                 execution_id=execution_id[:100],
                 batch_id=str(history.batch_id)[:100] if history.batch_id is not None else None,
                 api_id=str(history.api_id)[:100] if history.api_id is not None else None,
-                api_name=history.api_name,
+                api_name=str(history.api_name)[:255] if history.api_name is not None else None,
                 project_id=history.project_id,
                 schedule_id=history.schedule_id,
-                feature_name=history.feature_name,
+                feature_name=str(history.feature_name)[:255] if history.feature_name is not None else None,
                 flow_id=str(history.flow_id)[:100] if history.flow_id is not None else None,
                 node_id=str(history.node_id)[:100] if history.node_id is not None else None,
-                node_name=history.node_name,
+                node_name=str(history.node_name)[:255] if history.node_name is not None else None,
                 method=str(history.method)[:20] if history.method is not None else "GET",
                 url=history.url,
                 request_headers=history.request_headers,
@@ -205,7 +205,7 @@ class HistoryService:
                 processed_url=history.processed_url,
                 user_id=user_id,
                 environment_id=history.environment_id,
-                environment_name=history.environment_name,
+                environment_name=str(history.environment_name)[:100] if history.environment_name is not None else None,
                 assertions=[a.model_dump() for a in history.assertions] if history.assertions else None,
                 video_url=history.video_url,
                 healed_selector=history.healed_selector,
@@ -435,7 +435,6 @@ class HistoryService:
         )
 
         if exclude_api:
-            from sqlalchemy import not_, or_
             methods = ['GET %', 'POST %', 'PUT %', 'PATCH %', 'DELETE %', 'HEAD %', 'OPTIONS %']
             api_conditions = []
             if hasattr(ModelClass, 'api_name'):

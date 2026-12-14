@@ -534,6 +534,12 @@ def execute_job_logic(schedule_id: int, failed_item_ids: list = None):
                 schedule.last_run_status = 'failure' if fail_count > 0 else 'success'
             db.commit()
 
+        # Clear live active node highlights before DAST post-scan phase
+        try:
+            FlowExecutorService._clear_active_nodes(schedule_id)
+        except Exception:
+            pass
+
         # Finalize OWASP ZAP DAST scan if enabled for this schedule (unless cancelled)
         try:
             from app.services.dast_service import DastService
@@ -606,6 +612,12 @@ def execute_job_logic(schedule_id: int, failed_item_ids: list = None):
                 DastService.release_session(schedule_id)
             except Exception:
                 pass
+
+        try:
+            from app.services.flow_executor_service import FlowExecutorService
+            FlowExecutorService._clear_active_nodes(schedule_id)
+        except Exception:
+            pass
 
         # Close the session to free resources
         if session:

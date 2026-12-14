@@ -166,18 +166,36 @@ class PerformanceService:
         writer_thread.daemon = True
         writer_thread.start()
 
+        # Load base environment/global variables if environment_id is supplied
+        import copy
+        base_env_vars = {}
+        if environment_id:
+            try:
+                from app.models.flow_models import Environment
+                from app.services.flow_executor_service import FlowExecutorService
+                env_obj = db.query(Environment).filter(Environment.id == environment_id).first()
+                if env_obj and env_obj.project_id:
+                    base_env_vars = FlowExecutorService.get_merged_variables(db, env_obj.project_id, environment_id)
+            except Exception as env_load_err:
+                logger.warning(f"⚠️ Failed loading environment variables for load test: {env_load_err}")
+
         def worker(initial_delay: float):
             if initial_delay > 0:
                 time.sleep(initial_delay)
             # Use Session to pool connections
             with requests.Session() as session:
                 session.trust_env = False
-                vu_variables = {}
+                vu_variables = copy.deepcopy(base_env_vars)
                 import random
                 while time.time() < stop_time and active_tests.get(job_id, False):
                     # Inject dataset row if available
                     if dataset and isinstance(dataset, list) and len(dataset) > 0:
-                        vu_variables.update(random.choice(dataset))
+                        row = random.choice(dataset)
+                        if isinstance(row, dict):
+                            for rk, rv in row.items():
+                                norm_rk = str(rk).strip().upper()
+                                if norm_rk:
+                                    vu_variables[norm_rk] = rv
                         
                     # Iterate sequentially over the flow
                     executed_any = False

@@ -7,9 +7,11 @@ import uuid
 import json
 from jose import jwt, JWTError
 
+from app.database import get_db
 from app.auth import get_current_user, authenticate_ws_token
 from app.models.user_models import UserDB
 from app.services.web_inspector_service import WebInspectorService
+from sqlalchemy.orm import Session
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +20,9 @@ router = APIRouter()
 class SessionStartPayload(BaseModel):
     session_id: Optional[str] = None
     steps: Optional[List[Dict[str, Any]]] = None
+    product_id: Optional[int] = None
+    environment_id: Optional[int] = None
+    variables: Optional[Dict[str, Any]] = None
 
 @router.websocket("/session/ws/{session_id}")
 async def websocket_endpoint(websocket: WebSocket, session_id: str, token: Optional[str] = Query(None)):
@@ -125,13 +130,25 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str, token: Optio
             pass
 
 @router.post("/session/start")
-async def start_web_session(payload: SessionStartPayload = None, initial_url: str = None, session_id: str = None, current_user: UserDB = Depends(get_current_user)):
+async def start_web_session(payload: SessionStartPayload = None, initial_url: str = None, session_id: str = None, product_id: Optional[int] = None, environment_id: Optional[int] = None, db: Session = Depends(get_db), current_user: UserDB = Depends(get_current_user)):
     """Starts a live web session."""
     final_session_id = session_id or (payload.session_id if payload else None) or str(uuid.uuid4())
     try:
         import base64
         steps = payload.steps if payload else None
-        snapshot, image_bytes = await WebInspectorService.start_session(final_session_id, initial_url, steps=steps, user_id=current_user.id)
+        resolved_product_id = product_id if product_id is not None else (payload.product_id if payload else None)
+        resolved_env_id = environment_id if environment_id is not None else (payload.environment_id if payload else None)
+        incoming_vars = payload.variables if payload else None
+        snapshot, image_bytes = await WebInspectorService.start_session(
+            final_session_id,
+            initial_url,
+            steps=steps,
+            user_id=current_user.id,
+            db=db,
+            product_id=resolved_product_id,
+            environment_id=resolved_env_id,
+            variables=incoming_vars,
+        )
         if image_bytes:
             snapshot["image_b64"] = base64.b64encode(image_bytes).decode("utf-8")
         return {"session_id": final_session_id, **snapshot}
@@ -188,10 +205,10 @@ async def resize_session(session_id: str, payload: dict, current_user: UserDB = 
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.post("/session/{session_id}/interact")
-async def interact(session_id: str, action: dict, skip_tree: bool = False, current_user: UserDB = Depends(get_current_user)):
+async def interact(session_id: str, action: dict, skip_tree: bool = False, db: Session = Depends(get_db), current_user: UserDB = Depends(get_current_user)):
     """Executes a web interaction."""
     try:
-        res, image_bytes = await WebInspectorService.interact(session_id, action, skip_tree=skip_tree)
+        res, image_bytes = await WebInspectorService.interact(session_id, action, skip_tree=skip_tree, db=db)
         if image_bytes:
             import base64
             res["image_b64"] = base64.b64encode(image_bytes).decode("utf-8")

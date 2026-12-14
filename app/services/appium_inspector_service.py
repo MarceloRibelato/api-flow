@@ -52,14 +52,32 @@ class AppiumInspectorService:
             return None
 
     @classmethod
-    def start_session(cls, session_id: str, db, product_id: int, steps: List[Dict[str, Any]] = None, device_id=None) -> dict:
+    def start_session(
+        cls,
+        session_id: str,
+        db,
+        product_id: int,
+        steps: List[Dict[str, Any]] = None,
+        device_id=None,
+        environment_id: Optional[int] = None,
+        variables: Optional[Dict[str, Any]] = None,
+    ) -> dict:
         """Starts a persistent driver session if one does not exist."""
         cls._cleanup_zombie_sessions()
         cls._touch_session(session_id)
         # 1. Verifica cache L1 (Memória local)
         if session_id in _active_sessions:
             logger.info(f"🔍 [Inspector] Session {session_id} is already active locally.")
-            return cls.get_snapshot(session_id)
+            existing_exec = _active_sessions[session_id]
+            existing_exec._db = db
+            snap = cls.get_snapshot(session_id)
+            if getattr(existing_exec, "_variables", None):
+                snap["extracted"] = {
+                    k: (v.get("value", v) if isinstance(v, dict) else v)
+                    for k, v in existing_exec._variables.items()
+                    if isinstance(k, str)
+                }
+            return snap
             
         # 2. Verifica cache L2 (Redis) para ver se outro worker já iniciou
         try:
@@ -74,6 +92,35 @@ class AppiumInspectorService:
         logger.info(f"🔍 [Inspector] Starting new session {session_id} for product {product_id}...")
         executor = AppiumExecutorService()
         try:
+            # Resolve merged Global + Environment variables and canonical project_id for persistence
+            persist_project_id = product_id
+            merged_vars = {}
+            try:
+                from app.services.flow_executor_service import FlowExecutorService
+                from app.models.flow_models import Environment
+
+                if environment_id is not None and db is not None:
+                    env_obj = db.query(Environment).filter(Environment.id == environment_id).first()
+                    if env_obj and env_obj.project_id:
+                        persist_project_id = env_obj.project_id
+                if db is not None and product_id is not None:
+                    merged_vars = FlowExecutorService.get_merged_variables(db, product_id, environment_id)
+            except Exception as var_init_err:
+                logger.warning(f"🔍 [Inspector] Failed loading env variables: {var_init_err}")
+
+            if isinstance(variables, dict):
+                for k, v in variables.items():
+                    norm_k = str(k).strip().upper()
+                    if norm_k:
+                        merged_vars[norm_k] = v
+
+            executor.set_variable_context(
+                variables=merged_vars,
+                db=db,
+                product_id=persist_project_id,
+                env_id=environment_id,
+            )
+
             executor.start_sync(db=db, product_id=product_id, device_id=device_id)
             _active_sessions[session_id] = executor
             
@@ -92,6 +139,7 @@ class AppiumInspectorService:
             # If we have steps, try to replay them
             failed_step_index = None
             failed_step_error = None
+            session_extracted = {}
             
             if steps:
                 total_steps = len(steps)
@@ -120,12 +168,16 @@ class AppiumInspectorService:
                             snapshot["paused_step_index"] = idx
                             snapshot["is_paused"] = True
                             snapshot["remap_requested"] = True
+                            if session_extracted:
+                                snapshot["extracted"] = session_extracted
                             return snapshot
 
                         logger.info(f"🔍 [Inspector] Replaying step {idx + 1}/{total_steps} ({node_name} - {step_name}): {step}")
                         result = executor.execute_step_sync(step, db=db)
                         if result.get("status", 500) >= 400:
                             raise Exception(result.get("text", "Unknown Appium Execution Error"))
+                        if isinstance(result.get("extracted"), dict) and result["extracted"]:
+                            session_extracted.update(result["extracted"])
                         
                         if result.get("warning"):
                             logger.warning(f"⚠️ [Inspector] Step {idx + 1} Warning: {result.get('warning')}")
@@ -161,6 +213,8 @@ class AppiumInspectorService:
             if failed_step_index is not None:
                 snapshot["failed_step_index"] = failed_step_index
                 snapshot["failed_step_error"] = failed_step_error
+            if session_extracted:
+                snapshot["extracted"] = session_extracted
             
             return snapshot
         except Exception as e:
@@ -233,6 +287,13 @@ class AppiumInspectorService:
 
         try:
             logger.info(f"🔍 [Inspector] Interactive Execution: {action}")
+            executor._db = db
+            if isinstance(action.get("variables"), dict) and action["variables"]:
+                executor.set_variable_context(variables={
+                    **(getattr(executor, "_variables", None) or {}),
+                    **{str(k).strip().upper(): v for k, v in action["variables"].items()}
+                }, db=db)
+
             # Borrow execute_step_sync from executor
             result = executor.execute_step_sync(action, db=db)
             if result.get("status", 500) >= 400:
@@ -241,7 +302,14 @@ class AppiumInspectorService:
             # Sleep briefly to let animations settle
             time.sleep(0.4 if skip_tree else 0.8)
             
-            return cls.get_snapshot(session_id, skip_tree=skip_tree)
+            snapshot = cls.get_snapshot(session_id, skip_tree=skip_tree)
+            if isinstance(result.get("extracted"), dict) and result["extracted"]:
+                snapshot["extracted"] = result["extracted"]
+            elif result.get("extracted_value") is not None:
+                snapshot["extracted_value"] = result["extracted_value"]
+            if result.get("api_result"):
+                snapshot["api_result"] = result["api_result"]
+            return snapshot
         except Exception as e:
             logger.error(f"🔍 [Inspector] Interaction failed: {e}")
             raise e

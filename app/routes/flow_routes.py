@@ -270,12 +270,19 @@ def test_db_connection(
     current_user: UserDB = Depends(get_current_user)
 ):
     """Testa uma consulta de banco de dados e retorna o resultado"""
+    from app.services.flow_executor_service import FlowExecutorService
+    from app.services.extraction_engine import persist_extracted_vars
+    from app.models.flow_models import Environment
+
+    project_id = getattr(data, "projectId", None)
+    if not project_id and data.environmentId:
+        env_obj = db.query(Environment).filter(Environment.id == data.environmentId).first()
+        if env_obj:
+            project_id = env_obj.project_id
+
     variables_dict = {}
-    
-    if data.environmentId:
-        from app.models.variable_model import Variable
-        vars_db = db.query(Variable).filter(Variable.environment_id == data.environmentId).all()
-        variables_dict = {v.name: v.value for v in vars_db}
+    if project_id or data.environmentId:
+        variables_dict = FlowExecutorService.get_merged_variables(db, project_id, data.environmentId)
 
     step_data = {
         "connection_string": data.connectionString,
@@ -285,7 +292,10 @@ def test_db_connection(
         "extracts": data.extracts or []
     }
     
-    return DatabaseExecutorService.execute_db_step(step_data, variables_dict)
+    res = DatabaseExecutorService.execute_db_step(step_data, variables_dict)
+    if res.get("extracted") and project_id:
+        persist_extracted_vars(res["extracted"], db=db, product_id=project_id, env_id=data.environmentId)
+    return res
 
 from app.schemas.flow_schemas import HealStepSchema
 @router.put("/heal-step")

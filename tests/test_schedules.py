@@ -177,3 +177,46 @@ def test_create_schedule_api_flow_type_default(client, db_session):
     assert response.status_code == 200
     data = response.json()
     assert data.get("flow_type", "api") == "api"
+
+
+def test_get_schedule_exposes_active_node_ids_and_clears_during_dast_or_completion(client, db_session, monkeypatch):
+    token = get_auth_token_and_admin(client, db_session, "sched_active_nodes_user")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    create_resp = client.post("/agendamentos/", headers=headers, json={
+        "name": "Live Active Nodes Schedule",
+        "type": "flow",
+        "flow_type": "api",
+        "target_id": 55,
+        "run_at": (datetime.utcnow() + timedelta(minutes=10)).isoformat(),
+        "dast_enabled": True,
+        "dast_mode": "passive",
+    })
+    assert create_resp.status_code == 200
+    sched_id = create_resp.json()["id"]
+
+    from app.services.dast_service import DastService
+    from app.services.flow_executor_service import FlowExecutorService
+
+    monkeypatch.setattr(DastService, "get_live_status", staticmethod(lambda sid: None))
+    monkeypatch.setattr(FlowExecutorService, "get_active_nodes", staticmethod(lambda sid: ["node_2"]))
+
+    resp_running = client.get(f"/agendamentos/{sched_id}", headers=headers)
+    assert resp_running.status_code == 200
+    assert resp_running.json()["active_node_ids"] == ["node_2"]
+
+    # During ZAP phase, active_node_ids must clear even if Redis still held a value
+    monkeypatch.setattr(DastService, "get_live_status", staticmethod(lambda sid: {"phase": "passive_wait", "progress": 40}))
+    resp_dast = client.get(f"/agendamentos/{sched_id}", headers=headers)
+    assert resp_dast.status_code == 200
+    assert resp_dast.json()["active_node_ids"] == []
+
+    # Completed schedules always report active_node_ids=[] and dast_live_status=None
+    sched_obj = db_session.query(ScheduleModel).filter(ScheduleModel.id == sched_id).first()
+    sched_obj.status = "completed"
+    db_session.commit()
+
+    resp_done = client.get(f"/agendamentos/{sched_id}", headers=headers)
+    assert resp_done.status_code == 200
+    assert resp_done.json()["active_node_ids"] == []
+    assert resp_done.json()["dast_live_status"] is None

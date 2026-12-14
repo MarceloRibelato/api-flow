@@ -118,41 +118,64 @@ def replace_vars(text: str, variables: dict) -> str:
         else:
             setattr(obj, attr, value)
 
+    def resolve_val_entry(val):
+        if has_attr(val, 'type') and get_attr(val, 'type') == 'faker' and get_attr(val, 'faker_type'):
+            if not has_attr(val, '_generated_value'):
+                dynamic_val = _generate_faker_value(get_attr(val, 'faker_type'), get_attr(val, 'faker_options', {}))
+                set_attr(val, '_generated_value', dynamic_val)
+                logger.debug(f"Generated and cached dynamic faker value: {dynamic_val}")
+            gen_val = get_attr(val, '_generated_value')
+            return "" if gen_val is None else str(gen_val)
+
+        if has_attr(val, 'value'):
+            raw = get_attr(val, 'value')
+            return "" if raw is None else str(raw)
+        return "" if val is None else str(val)
+
     def replacer(match):
         var_name = match.group(1).strip().upper()
 
         # 1. Direct Lookup (fastest path)
         if var_name in variables:
-            val = variables[var_name]
-            
-            # If it's a Variable object/dict and has a faker_type, generate it dynamically
-            if has_attr(val, 'type') and get_attr(val, 'type') == 'faker' and get_attr(val, 'faker_type'):
-                if not has_attr(val, '_generated_value'):
-                    dynamic_val = _generate_faker_value(get_attr(val, 'faker_type'), get_attr(val, 'faker_options', {}))
-                    set_attr(val, '_generated_value', dynamic_val)
-                    logger.debug(f"Generated and cached dynamic faker value for '{var_name}': {dynamic_val}")
-                return str(get_attr(val, '_generated_value'))
-                
-            if has_attr(val, 'value'):
-                return str(get_attr(val, 'value'))
-            return str(val)
+            return resolve_val_entry(variables[var_name])
 
-        # 2. Fallback: scan objects by .name attribute
+        # 2. Case-insensitive key lookup (handles lowercase plain strings from datasets/DB/Appium)
+        for k, v in variables.items():
+            if isinstance(k, str) and k.strip().upper() == var_name:
+                return resolve_val_entry(v)
+
+        # 3. Fallback: scan objects by .name attribute
         for v in variables.values():
-            if has_attr(v, 'name') and get_attr(v, 'name').upper() == var_name:
-                if has_attr(v, 'type') and get_attr(v, 'type') == 'faker' and get_attr(v, 'faker_type'):
-                    if not has_attr(v, '_generated_value'):
-                        dynamic_val = _generate_faker_value(get_attr(v, 'faker_type'), get_attr(v, 'faker_options', {}))
-                        set_attr(v, '_generated_value', dynamic_val)
-                        logger.debug(f"Generated and cached dynamic faker value for '{var_name}' (Fallback Match): {dynamic_val}")
-                    return str(get_attr(v, '_generated_value'))
-                    
-                log_val = '••••••••' if get_attr(v, 'type') == 'secret' else get_attr(v, 'value')
+            if has_attr(v, 'name') and str(get_attr(v, 'name') or '').strip().upper() == var_name:
+                resolved = resolve_val_entry(v)
+                log_val = '••••••••' if get_attr(v, 'type') == 'secret' else resolved
                 logger.debug(f"Replaced '{match.group(1)}' with '{log_val}' (Fallback Match)")
-                return str(get_attr(v, 'value'))
+                return resolved
 
-        # 3. Not found — keep original placeholder
+        # 4. Not found — keep original placeholder
         logger.warning(f"Variable '{var_name}' NOT FOUND. Available: {list(variables.keys())}")
         return match.group(0)
 
-    return re.sub(r'\{\{([\w\.\-_]+)\}\}', replacer, text)
+    return re.sub(r'\{\{\s*([\w\.\-_]+)\s*\}\}', replacer, text)
+
+
+def replace_vars_in_data(obj, variables: dict, skip_keys: set = None):
+    """
+    Recursively replaces {{VAR}} placeholders in strings nested inside dicts/lists
+    without json.dumps/json.loads round-trips (safe for quotes/newlines in values).
+    """
+    if not variables:
+        return obj
+    if isinstance(obj, str):
+        return replace_vars(obj, variables)
+    if isinstance(obj, list):
+        return [replace_vars_in_data(item, variables, skip_keys=skip_keys) for item in obj]
+    if isinstance(obj, dict):
+        result = {}
+        for k, v in obj.items():
+            if skip_keys and k in skip_keys:
+                result[k] = v
+            else:
+                result[k] = replace_vars_in_data(v, variables, skip_keys=skip_keys)
+        return result
+    return obj

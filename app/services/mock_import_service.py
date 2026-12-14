@@ -443,12 +443,18 @@ class MockImportService:
         body = None
 
         try:
-            tokens = shlex.split(curl_str.strip())
+            lines = curl_str.replace("\r\n", "\n").split("\n")
+            cleaned = "\n".join(line for line in lines if not line.lstrip().startswith("#")).strip()
+            cleaned = re.sub(r"\\\n", " ", cleaned).strip()
+            tokens = shlex.split(cleaned)
             i = 0
             while i < len(tokens):
                 token = tokens[i]
                 if token in ["-X", "--request"] and i + 1 < len(tokens):
                     method = tokens[i + 1].upper()
+                    i += 2
+                elif token in ["--url"] and i + 1 < len(tokens):
+                    url = tokens[i + 1]
                     i += 2
                 elif token in ["-H", "--header"] and i + 1 < len(tokens):
                     header_str = tokens[i + 1]
@@ -456,7 +462,7 @@ class MockImportService:
                         k, v = header_str.split(":", 1)
                         headers[k.strip()] = v.strip()
                     i += 2
-                elif token in ["-d", "--data", "--data-raw", "--data-binary"] and i + 1 < len(tokens):
+                elif token in ["-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--body", "--json"] and i + 1 < len(tokens):
                     body = tokens[i + 1]
                     if method == "GET":
                         method = "POST"

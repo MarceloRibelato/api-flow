@@ -181,6 +181,12 @@ def stop_execution(
     except Exception:
         pass
 
+    try:
+        from app.services.flow_executor_service import FlowExecutorService
+        FlowExecutorService._clear_active_nodes(schedule_id)
+    except Exception:
+        pass
+
     schedule.last_run_status = 'cancelled'
     if not getattr(schedule, 'cron_expression', None):
         schedule.status = 'cancelled'

@@ -629,3 +629,66 @@ class TestDastService(unittest.TestCase):
         self.assertIn("if failed_item_ids:", block)
         self.assertGreater(block.index("existing_batch_id = first_hist[0]"), block.index("if failed_item_ids:"))
         self.assertGreater(block.index("current_session_retry_count = (max_retry or 0) + 1"), block.index("if failed_item_ids:"))
+
+    def test_flow_executor_tracks_active_node_transitions_in_redis(self):
+        from app.services.flow_executor_service import FlowExecutorService
+
+        store = {}
+        ttls = {}
+
+        class _FakePipe:
+            def __init__(self):
+                self.ops = []
+
+            def srem(self, key, member):
+                self.ops.append(("srem", key, member))
+                return self
+
+            def sadd(self, key, member):
+                self.ops.append(("sadd", key, member))
+                return self
+
+            def expire(self, key, ttl):
+                self.ops.append(("expire", key, ttl))
+                return self
+
+            def execute(self):
+                for op, key, val in self.ops:
+                    if op == "srem":
+                        store.get(key, set()).discard(val)
+                    elif op == "sadd":
+                        store.setdefault(key, set()).add(val)
+                    elif op == "expire":
+                        ttls[key] = val
+
+        class _FakeRedis:
+            def pipeline(self):
+                return _FakePipe()
+
+            def srem(self, key, member):
+                store.get(key, set()).discard(member)
+
+            def delete(self, key):
+                store.pop(key, None)
+
+            def smembers(self, key):
+                return set(store.get(key, set()))
+
+        fake_rc = _FakeRedis()
+        with patch.object(FlowExecutorService, "_get_exec_redis_client", return_value=fake_rc):
+            FlowExecutorService._mark_node_active(99, "node_1", replace_node_id=None)
+            self.assertEqual(FlowExecutorService.get_active_nodes(99), ["node_1"])
+            self.assertEqual(ttls.get("exec_active_nodes:99"), 600)
+
+            FlowExecutorService._mark_node_active(99, "node_2", replace_node_id="node_1")
+            self.assertEqual(FlowExecutorService.get_active_nodes(99), ["node_2"])
+
+            # Parallel branch runs node_3 concurrently alongside node_2
+            FlowExecutorService._mark_node_active(99, "node_3", replace_node_id=None)
+            self.assertEqual(FlowExecutorService.get_active_nodes(99), ["node_2", "node_3"])
+
+            FlowExecutorService._mark_node_inactive(99, "node_2")
+            self.assertEqual(FlowExecutorService.get_active_nodes(99), ["node_3"])
+
+            FlowExecutorService._clear_active_nodes(99)
+            self.assertEqual(FlowExecutorService.get_active_nodes(99), [])

@@ -8,57 +8,106 @@ class ImportService:
     def parse_curl(curl_command: str) -> dict:
         """
         Parses a cURL command string into a dictionary representing the API request.
+        Handles leading shell comments (# ...), CRLF, backslash line continuations,
+        escaped double-quoted JSON payloads, and extended curl data/header/url flags.
         """
-        curl_command = curl_command.strip()
-        if not curl_command.lower().startswith('curl'):
+        lines = curl_command.replace("\r\n", "\n").split("\n")
+        cleaned_lines = [line for line in lines if not line.lstrip().startswith("#")]
+        cleaned_command = "\n".join(cleaned_lines).strip()
+        # Handle unquoted trailing backslash-newline continuations cleanly before shlex
+        cleaned_command = re.sub(r"\\\n", " ", cleaned_command).strip()
+
+        if not cleaned_command.lower().startswith("curl"):
             raise ValueError("Invalid cURL command")
 
         # Basic parsing using shlex to handle quotes correctly
         try:
-            tokens = shlex.split(curl_command)
+            tokens = shlex.split(cleaned_command)
         except Exception:
-             # Fallback for simple split if shlex fails (e.g. unclosed quotes)
-            tokens = curl_command.split()
+            # Fallback for simple split if shlex fails (e.g. unclosed quotes)
+            tokens = cleaned_command.split()
 
         method = "GET"
+        method_explicit = False
         url = ""
         headers = {}
-        body = None
-        
-        i = 1 # Skip 'curl'
+        data_parts = []
+        is_json_flag = False
+        value_flags = {
+            "-A", "--user-agent", "-e", "--referer", "-o", "--output",
+            "-m", "--max-time", "--connect-timeout", "-x", "--proxy",
+            "-w", "--write-out", "--cert", "--key", "--cacert", "-F", "--form",
+        }
+
+        i = 1  # Skip 'curl'
         while i < len(tokens):
             token = tokens[i]
-            
-            if token in ["-X", "--request"] and i + 1 < len(tokens):
-                method = tokens[i+1].upper()
+
+            if token in ("-X", "--request") and i + 1 < len(tokens):
+                method = tokens[i + 1].upper()
+                method_explicit = True
                 i += 2
-            elif token in ["-H", "--header"] and i + 1 < len(tokens):
-                header_parts = tokens[i+1].split(":", 1)
+            elif token.startswith("--request="):
+                method = token.split("=", 1)[1].upper()
+                method_explicit = True
+                i += 1
+            elif token == "--url" and i + 1 < len(tokens):
+                url = tokens[i + 1].strip("'\"")
+                i += 2
+            elif token.startswith("--url="):
+                url = token.split("=", 1)[1].strip("'\"")
+                i += 1
+            elif token in ("-H", "--header") and i + 1 < len(tokens):
+                header_parts = tokens[i + 1].split(":", 1)
                 if len(header_parts) == 2:
                     headers[header_parts[0].strip()] = header_parts[1].strip()
                 i += 2
-            elif token in ["-d", "--data", "--data-raw", "--data-binary"] and i + 1 < len(tokens):
-                body = tokens[i+1]
-                if method == "GET": method = "POST" # Default to POST if data is present
+            elif token.startswith("--header="):
+                header_parts = token.split("=", 1)[1].split(":", 1)
+                if len(header_parts) == 2:
+                    headers[header_parts[0].strip()] = header_parts[1].strip()
+                i += 1
+            elif token in ("-b", "--cookie") and i + 1 < len(tokens):
+                headers["Cookie"] = tokens[i + 1]
+                i += 2
+            elif token in ("-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii", "--body", "--json") and i + 1 < len(tokens):
+                if token == "--json":
+                    is_json_flag = True
+                data_parts.append(tokens[i + 1])
+                if not method_explicit:
+                    method = "POST"
+                i += 2
+            elif any(token.startswith(f + "=") for f in ("--data", "--data-raw", "--data-binary", "--data-urlencode", "--body", "--json")):
+                flag_name, flag_val = token.split("=", 1)
+                if flag_name == "--json":
+                    is_json_flag = True
+                data_parts.append(flag_val)
+                if not method_explicit:
+                    method = "POST"
+                i += 1
+            elif token in value_flags and i + 1 < len(tokens):
                 i += 2
             elif token.startswith("-"):
-                 # Skip other flags for now
-                 i += 1
+                i += 1
             else:
-                # Assume it's the URL if it looks like one and we haven't found one yet
-                if not url and "http" in token:
+                if not url and ("http" in token or token.startswith("/")):
                     url = token
                 i += 1
 
-        # Cleanup URL if it has quotes (shlex should handle this, but just in case)
+        if is_json_flag and not any(k.lower() == "content-type" for k in headers):
+            headers["Content-Type"] = "application/json"
+
         url = url.strip("'\"")
+        body = None
+        if data_parts:
+            body = data_parts[0] if len(data_parts) == 1 else "&".join(data_parts)
 
         return {
             "method": method,
             "url": url,
             "headers": [{"key": k, "value": v} for k, v in headers.items()],
             "body": body,
-            "params": [] # Parse query params from URL if needed later
+            "params": [],
         }
 
     @staticmethod

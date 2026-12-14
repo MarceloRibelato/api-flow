@@ -180,3 +180,62 @@ def test_get_unique_apis(client):
     assert ("GET", "http://api.test/1") in methods_urls
     assert ("POST", "http://api.test/2") in methods_urls
 
+
+def test_get_history_batches_api_flow_with_exclude_api_false(client, db_session):
+    import re
+
+    raw_conn = db_session.connection().connection
+    sqlite_conn = getattr(raw_conn, "driver_connection", raw_conn)
+    sqlite_conn.create_function(
+        "regexp_replace",
+        3,
+        lambda val, pat, repl: re.sub(pat, repl, val) if val else val,
+    )
+
+    headers = get_headers(client, "batchhistuser")
+
+    for payload in [
+        {
+            "project_id": 1,
+            "flow_id": "33",
+            "batch_id": "manual_batch_1",
+            "execution_type": "api",
+            "url": "http://api.test/manual",
+            "method": "GET",
+            "status_code": 200,
+            "status_text": "OK",
+            "response_time": 90,
+        },
+        {
+            "project_id": 33,
+            "flow_id": "99",
+            "batch_id": "sched_batch_2_path_1",
+            "execution_type": "api",
+            "url": "http://api.test/dast",
+            "method": "POST",
+            "status_code": 201,
+            "status_text": "Created",
+            "response_time": 110,
+        },
+    ]:
+        create_resp = client.post("/history/", headers=headers, json=payload)
+        assert create_resp.status_code == 201
+
+    resp = client.get(
+        "/history/batches?project_id=1&flow_id=33&execution_type=api&exclude_api=false&page=1&limit=10",
+        headers=headers,
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["total"] == 2
+    batch_ids = {b["id"] for b in data["batches"]}
+    assert batch_ids == {"manual_batch_1", "sched_batch_2"}
+
+    # Verify exclude_api=true also works cleanly without local/global shadowing
+    resp_excluded = client.get(
+        "/history/batches?project_id=1&flow_id=33&execution_type=api&exclude_api=true&page=1&limit=10",
+        headers=headers,
+    )
+    assert resp_excluded.status_code == 200
+
+

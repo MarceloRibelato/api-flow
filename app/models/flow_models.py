@@ -62,6 +62,7 @@ class FlowEdgeDB(Base):
     type = Column(String(50))
     animated = Column(Boolean, default=False)
     label = Column(String(255), nullable=True)
+    source_handle = Column(String(50), nullable=True)
     
     flow = relationship("FlowDB", back_populates="flow_edges")
 

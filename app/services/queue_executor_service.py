@@ -13,29 +13,38 @@ class QueueExecutorService:
         """
         Executa um step de mensageria: Publicar (publish) ou Consumir (consume).
         """
-        from app.services.variable_extractor_service import VariableExtractorService
-        from app.services.flow_executor_service import FlowExecutorService
+        from app.services.variable_resolver import replace_vars, replace_vars_in_data
+        from app.services.extraction_engine import process_extractions
+        from app.services.assertion_engine import evaluate_all_assertions
         import time
 
-        broker = step.get('broker', 'rabbitmq')
-        action = step.get('action', 'publish')
-        connection_string_template = step.get('connectionString', '')
-        queue_name_template = step.get('queueName', '')
-        payload_template = step.get('payload', '')
-        timeout = int(step.get('timeout', 30000))
-        assertions = step.get('assertions', [])
-        extracts = step.get('extracts', [])
+        props = step.get('properties', {}) if isinstance(step.get('properties'), dict) else {}
+        merged = {**props, **step}
+
+        broker = merged.get('broker', 'rabbitmq')
+        action = merged.get('action', 'publish')
+        connection_string_template = merged.get('connectionString') or merged.get('connection_string') or ''
+        queue_name_template = merged.get('queueName') or merged.get('queue_name') or ''
+        payload_template = merged.get('payload', '')
+        timeout = int(merged.get('timeout', 30000) or 30000)
+        assertions = merged.get('assertions', []) or []
+        extracts = merged.get('extracts', []) or []
+        if isinstance(assertions, str):
+            try: assertions = json.loads(assertions)
+            except Exception: assertions = []
+        if isinstance(extracts, str):
+            try: extracts = json.loads(extracts)
+            except Exception: extracts = []
 
         # Interpolação
-        conn_str = VariableExtractorService.interpolate_string(connection_string_template, variables)
-        queue_name = VariableExtractorService.interpolate_string(queue_name_template, variables)
+        conn_str = replace_vars(str(connection_string_template or ""), variables)
+        queue_name = replace_vars(str(queue_name_template or ""), variables)
 
         # Tratar Payload (pode ser dict ou string)
-        if isinstance(payload_template, dict):
-            payload_str = json.dumps(payload_template)
-            payload_str = VariableExtractorService.interpolate_string(payload_str, variables)
+        if isinstance(payload_template, (dict, list)):
+            payload_str = json.dumps(replace_vars_in_data(payload_template, variables))
         else:
-            payload_str = VariableExtractorService.interpolate_string(str(payload_template or ""), variables)
+            payload_str = replace_vars(str(payload_template or ""), variables)
 
         start_time = time.time()
         result = {
@@ -47,7 +56,8 @@ class QueueExecutorService:
             "status": 500,
             "error": None,
             "response_time": 0,
-            "message": None
+            "message": None,
+            "extracted": {}
         }
 
         try:
@@ -64,29 +74,30 @@ class QueueExecutorService:
 
             # Assertions / Extracts para Consumer
             if action == 'consume' and result.get('status') == 200:
-                msg_dict = {}
+                msg_raw = result.get('message')
+                msg_text = msg_raw if isinstance(msg_raw, str) else json.dumps(msg_raw, ensure_ascii=False)
+                msg_dict = None
                 try:
-                    if isinstance(result.get('message'), str):
-                        msg_dict = json.loads(result.get('message'))
-                    elif isinstance(result.get('message'), dict):
-                        msg_dict = result.get('message')
+                    if isinstance(msg_raw, str):
+                        msg_dict = json.loads(msg_raw)
+                    elif isinstance(msg_raw, (dict, list)):
+                        msg_dict = msg_raw
                 except Exception:
-                    msg_dict = {"raw": result.get('message')}
+                    msg_dict = {"raw": msg_raw}
 
-                # Mapeia para o formato que o FlowExecutorService entende
-                pseudo_response = {
-                    "status_code": result.get('status'),
-                    "body": msg_dict,
-                    "headers": {}
-                }
-
-                extracted = FlowExecutorService.extract_variables(pseudo_response, extracts)
-                variables.update(extracted)
+                extracted = process_extractions(
+                    extracts, {}, msg_dict, variables,
+                    resp_status=200, resp_text=msg_text
+                )
                 result['extracted'] = extracted
 
-                assertion_results = FlowExecutorService.evaluate_assertions(pseudo_response, assertions)
+                resolved_assertions = replace_vars_in_data(assertions, variables) if assertions else []
+                assertion_results, assertions_passed = evaluate_all_assertions(
+                    resolved_assertions, 200, {}, msg_dict, msg_text,
+                    int((time.time() - start_time) * 1000)
+                )
                 result['assertion_results'] = assertion_results
-                result['assertions_passed'] = all(a['passed'] for a in assertion_results) if assertion_results else True
+                result['assertions_passed'] = assertions_passed
             else:
                 result['assertions_passed'] = True # Publish sempre passa se não deu erro
 

@@ -9,6 +9,7 @@ import time
 import threading
 import uuid
 from datetime import datetime
+from typing import List, Optional
 
 import requests
 from sqlalchemy.orm import Session
@@ -60,17 +61,81 @@ class FlowExecutorService:
         return _is_blocked_domain(url)
 
     @staticmethod
+    def _get_exec_redis_client():
+        import redis as _redis
+        from app.config import settings as _settings
+        return _redis.from_url(
+            _settings.REDIS_URL,
+            decode_responses=True,
+            socket_connect_timeout=0.5,
+            socket_timeout=0.5,
+        )
+
+    @staticmethod
     def _is_execution_cancelled(schedule_id: int = None) -> bool:
         """Check Redis cancellation flag for a running schedule."""
         if not schedule_id:
             return False
         try:
-            import redis as _redis
-            from app.config import settings as _settings
-            _rc = _redis.from_url(_settings.REDIS_URL, decode_responses=True)
+            _rc = FlowExecutorService._get_exec_redis_client()
             return bool(_rc.get(f"exec_cancel:{schedule_id}"))
         except Exception:
             return False
+
+    @staticmethod
+    def _mark_node_active(
+        schedule_id: Optional[int],
+        node_id: Optional[str],
+        replace_node_id: Optional[str] = None,
+    ) -> None:
+        """Publish currently executing node ID in Redis for live canvas highlight."""
+        if not schedule_id or not node_id:
+            return
+        try:
+            _rc = FlowExecutorService._get_exec_redis_client()
+            key = f"exec_active_nodes:{schedule_id}"
+            pipe = _rc.pipeline()
+            if replace_node_id and str(replace_node_id) != str(node_id):
+                pipe.srem(key, str(replace_node_id))
+            pipe.sadd(key, str(node_id))
+            pipe.expire(key, 600)
+            pipe.execute()
+        except Exception as err:
+            logger.debug(f"Active node mark warning for schedule {schedule_id}: {err}")
+
+    @staticmethod
+    def _mark_node_inactive(schedule_id: Optional[int], node_id: Optional[str]) -> None:
+        """Remove a finished node ID from the active Redis set."""
+        if not schedule_id or not node_id:
+            return
+        try:
+            _rc = FlowExecutorService._get_exec_redis_client()
+            _rc.srem(f"exec_active_nodes:{schedule_id}", str(node_id))
+        except Exception as err:
+            logger.debug(f"Active node unmark warning for schedule {schedule_id}: {err}")
+
+    @staticmethod
+    def _clear_active_nodes(schedule_id: Optional[int]) -> None:
+        """Clear all tracked active node IDs for a schedule."""
+        if not schedule_id:
+            return
+        try:
+            _rc = FlowExecutorService._get_exec_redis_client()
+            _rc.delete(f"exec_active_nodes:{schedule_id}")
+        except Exception as err:
+            logger.debug(f"Active node clear warning for schedule {schedule_id}: {err}")
+
+    @staticmethod
+    def get_active_nodes(schedule_id: Optional[int]) -> List[str]:
+        """Fetch sorted list of currently executing node IDs for a schedule."""
+        if not schedule_id:
+            return []
+        try:
+            _rc = FlowExecutorService._get_exec_redis_client()
+            members = _rc.smembers(f"exec_active_nodes:{schedule_id}") or set()
+            return sorted(str(m) for m in members if m is not None and str(m) != "")
+        except Exception:
+            return []
 
     @staticmethod
     def _resolve_mobile_device_targets(db: Session, product_id: int, max_concurrency: int = None, mobile_parallel_mode: str = 'distribute', mobile_device_ids: list = None) -> list:
@@ -193,6 +258,23 @@ class FlowExecutorService:
             # 1. Load full flow data with cards (Robust field access)
             p_id = flow_meta.get('project_id') or flow_meta.get('projectId')
             f_id = flow_meta.get('id')
+
+            persist_project_id = product_id
+            if env_id and db is not None:
+                try:
+                    from app.models.flow_models import Environment as _EnvModel
+                    _env_obj = db.query(_EnvModel).filter(_EnvModel.id == env_id).first()
+                    if _env_obj and _env_obj.project_id:
+                        persist_project_id = _env_obj.project_id
+                except Exception:
+                    pass
+            if not persist_project_id and p_id and db is not None:
+                try:
+                    _feat = db.query(FeatureModel).filter(FeatureModel.id == p_id).first()
+                    if _feat and _feat.product_id:
+                        persist_project_id = _feat.product_id
+                except Exception:
+                    pass
             
             # If flow_meta already contains the nodes/edges, we can skip redundant loading
             # unless definitive_only is required and flow_meta was not explicitly loaded as definitive.
@@ -242,7 +324,18 @@ class FlowExecutorService:
             for nid in node_ids:
                 c_obj = cards.get(nid) if cards else None
                 n_data = (node_map.get(nid) or {}).get('data') or {}
-                ntype = (c_obj.get('nodeType') if c_obj else None) or n_data.get('nodeType')
+                c_ntype = c_obj.get('nodeType') if isinstance(c_obj, dict) else None
+                d_ntype = n_data.get('nodeType') if isinstance(n_data, dict) else None
+                if c_ntype in ('condition', 'loop', 'try_catch'):
+                    ntype = c_ntype
+                elif d_ntype in ('condition', 'loop', 'try_catch'):
+                    ntype = d_ntype
+                elif isinstance(c_obj, dict) and c_obj.get('conditionConfig'):
+                    ntype = 'condition'
+                elif isinstance(n_data, dict) and n_data.get('conditionConfig'):
+                    ntype = 'condition'
+                else:
+                    ntype = c_ntype or d_ntype
                 if ntype == 'condition':
                     condition_nodes.add(nid)
                 elif ntype == 'loop':
@@ -260,35 +353,55 @@ class FlowExecutorService:
                 if tgt not in adj[src]:
                     adj[src].append(tgt)
                 in_degree[tgt] += 1
-                s_handle = str(edge.get('sourceHandle') or '').lower()
+                s_handle = str(edge.get('sourceHandle') or edge.get('source_handle') or '').strip().lower()
                 e_label = str(edge.get('label') or '').strip().upper()
                 if src in condition_branches:
-                    if s_handle == 'true' or e_label.startswith('TRUE'):
-                        condition_branches[src]['true'].append(tgt)
-                    elif s_handle == 'false' or e_label.startswith('FALSE'):
-                        condition_branches[src]['false'].append(tgt)
+                    if (
+                        s_handle in ('true', 't', 'yes', 'sim')
+                        or e_label in ('T', 'TRUE', 'SIM', 'VERDADEIRO', 'YES')
+                        or e_label.startswith(('TRUE', 'SIM', 'VERDADEIRO'))
+                    ):
+                        if tgt not in condition_branches[src]['true']:
+                            condition_branches[src]['true'].append(tgt)
+                    elif (
+                        s_handle in ('false', 'f', 'no', 'nao', 'não', 'else')
+                        or e_label in ('F', 'FALSE', 'NAO', 'NÃO', 'FALSO', 'NO', 'ELSE', 'SENAO', 'SENÃO')
+                        or e_label.startswith(('FALSE', 'NAO', 'NÃO', 'FALSO', 'ELSE', 'SENAO', 'SENÃO'))
+                    ):
+                        if tgt not in condition_branches[src]['false']:
+                            condition_branches[src]['false'].append(tgt)
                     elif not condition_branches[src]['true']:
-                        condition_branches[src]['true'].append(tgt)
+                        if tgt not in condition_branches[src]['true']:
+                            condition_branches[src]['true'].append(tgt)
                     else:
-                        condition_branches[src]['false'].append(tgt)
+                        if tgt not in condition_branches[src]['false']:
+                            condition_branches[src]['false'].append(tgt)
                 elif src in loop_branches:
-                    if s_handle == 'loop' or e_label.startswith('LOOP') or e_label == 'L':
-                        loop_branches[src]['loop'].append(tgt)
-                    elif s_handle == 'done' or e_label.startswith('DONE') or e_label == 'D':
-                        loop_branches[src]['done'].append(tgt)
+                    if s_handle in ('loop', 'l') or e_label.startswith('LOOP') or e_label == 'L':
+                        if tgt not in loop_branches[src]['loop']:
+                            loop_branches[src]['loop'].append(tgt)
+                    elif s_handle in ('done', 'd') or e_label.startswith('DONE') or e_label == 'D':
+                        if tgt not in loop_branches[src]['done']:
+                            loop_branches[src]['done'].append(tgt)
                     elif not loop_branches[src]['loop']:
-                        loop_branches[src]['loop'].append(tgt)
+                        if tgt not in loop_branches[src]['loop']:
+                            loop_branches[src]['loop'].append(tgt)
                     else:
-                        loop_branches[src]['done'].append(tgt)
+                        if tgt not in loop_branches[src]['done']:
+                            loop_branches[src]['done'].append(tgt)
                 elif src in try_catch_branches:
-                    if s_handle == 'try' or e_label.startswith('TRY') or e_label == 'T':
-                        try_catch_branches[src]['try'].append(tgt)
-                    elif s_handle == 'catch' or e_label.startswith('CATCH') or e_label.startswith('ERR') or e_label == 'E':
-                        try_catch_branches[src]['catch'].append(tgt)
+                    if s_handle in ('try', 't') or e_label.startswith('TRY') or e_label == 'T':
+                        if tgt not in try_catch_branches[src]['try']:
+                            try_catch_branches[src]['try'].append(tgt)
+                    elif s_handle in ('catch', 'err', 'e') or e_label.startswith(('CATCH', 'ERR')) or e_label == 'E':
+                        if tgt not in try_catch_branches[src]['catch']:
+                            try_catch_branches[src]['catch'].append(tgt)
                     elif not try_catch_branches[src]['try']:
-                        try_catch_branches[src]['try'].append(tgt)
+                        if tgt not in try_catch_branches[src]['try']:
+                            try_catch_branches[src]['try'].append(tgt)
                     else:
-                        try_catch_branches[src]['catch'].append(tgt)
+                        if tgt not in try_catch_branches[src]['catch']:
+                            try_catch_branches[src]['catch'].append(tgt)
                 logger.debug(f"   Edge: {src} -> {tgt}")
 
             # FIND ALL PATHS (Scenarios) to run from START to END independently
@@ -326,7 +439,10 @@ class FlowExecutorService:
             base_variables_dict = copy.deepcopy(variables_dict)
             if dataset_row and isinstance(dataset_row, dict):
                 logger.info("Injecting dataset_row variables into execution context")
-                base_variables_dict.update(dataset_row)
+                for dk, dv in dataset_row.items():
+                    norm_dk = str(dk).strip().upper()
+                    if norm_dk:
+                        base_variables_dict[norm_dk] = dv
 
             final_variables = copy.deepcopy(base_variables_dict)
 
@@ -463,11 +579,15 @@ class FlowExecutorService:
             async def run_paths():
                 nonlocal flow_success_count, flow_fail_count, flow_failed, e2e_executor, final_variables, history_buffer
                 path_cache = {}
-                for path_number, path_nodes in selected_path_entries:
-                    if FlowExecutorService._is_execution_cancelled(schedule_id):
-                        logger.info(f"🛑 Execution {schedule_id} cancelled by user. Stopping before path {path_number}.")
-                        break
+                pending_paths = [(pn, list(pnodes), {}) for pn, pnodes in selected_path_entries]
+                next_path_number = max((pn for pn, _ in path_entries), default=0) + 1
+                MAX_DYNAMIC_PATHS = 50
+                total_paths_scheduled = len(pending_paths)
+
+                async def _execute_path_entry(path_number, path_nodes, forced_branch_choices):
+                    nonlocal flow_success_count, flow_fail_count, flow_failed, e2e_executor, final_variables, history_buffer, next_path_number, total_paths_scheduled
                     logger.info(f"🛣️ === Executing Scenario Path {path_number} === 🛣️")
+                    resolved_branch_choices = {}
                     
                     # Each path is a separate logical execution batch, preserving original path_number
                     batch_id = f"{base_batch_id}_path_{path_number}"
@@ -560,6 +680,41 @@ class FlowExecutorService:
                                         branch_queue.append(child_id)
                         return branch_ordered
 
+                    def _expand_branch_paths(start_ids, blocked_ids):
+                        routes = []
+                        blocked = set(blocked_ids or ())
+
+                        def _dfs_branch(nid, cur):
+                            if nid in blocked or nid in cur:
+                                if cur:
+                                    routes.append(list(cur))
+                                return
+                            next_cur = cur + [nid]
+                            if nid in control_flow_nodes:
+                                routes.append(next_cur)
+                                return
+                            neighbors = [ch for ch in adj.get(nid, []) if ch not in blocked]
+                            if not neighbors:
+                                routes.append(next_cur)
+                            else:
+                                for ch in neighbors:
+                                    if ch not in next_cur:
+                                        _dfs_branch(ch, next_cur)
+                                    else:
+                                        routes.append(next_cur)
+
+                        for sid in (start_ids or []):
+                            _dfs_branch(sid, [])
+
+                        deduped = []
+                        seen_routes = set()
+                        for r in routes:
+                            key = tuple(r)
+                            if r and key not in seen_routes:
+                                seen_routes.add(key)
+                                deduped.append(r)
+                        return deduped
+
                     def _set_path_var(k_name, v_val):
                         if not k_name:
                             return
@@ -579,83 +734,104 @@ class FlowExecutorService:
 
                     async def _eval_runtime_condition(cond_cfg):
                         nonlocal e2e_executor
-                        cond_type = str(cond_cfg.get('conditionType') or 'text_present').lower()
+                        cond_cfg = cond_cfg if isinstance(cond_cfg, dict) else {}
                         raw_target = str(cond_cfg.get('target') or '')
                         raw_expected = str(cond_cfg.get('expectedValue') or '')
-                        resolved_target = FlowExecutorService.replace_vars(raw_target, current_path_vars)
-                        resolved_expected = FlowExecutorService.replace_vars(raw_expected, current_path_vars)
-                        resolved_cfg = {**cond_cfg, 'target': resolved_target, 'expectedValue': resolved_expected}
-                        is_e2e_flow = effective_flow_type in ['e2e', 'mobile', 'web']
-                        if cond_type in ('var_equals', 'var_not_equals', 'var_contains', 'var_is_empty', 'var_is_not_empty'):
-                            var_key = raw_target.strip()
-                            if var_key.startswith('{{') and var_key.endswith('}}'):
-                                var_key = var_key[2:-2].strip()
-                            found_val = _get_path_var(var_key, None)
-                            actual_val = str(found_val if found_val is not None else resolved_target)
-                            if cond_type == 'var_equals':
-                                return (actual_val == resolved_expected), resolved_target
-                            if cond_type == 'var_not_equals':
-                                return (actual_val != resolved_expected), resolved_target
-                            if cond_type == 'var_contains':
-                                return (resolved_expected.lower() in actual_val.lower()), resolved_target
-                            if cond_type == 'var_is_empty':
-                                return (not actual_val.strip()), resolved_target
-                            return bool(actual_val.strip()), resolved_target
+                        resolved_target = raw_target
+                        try:
+                            cond_type = str(cond_cfg.get('conditionType') or 'text_present').lower()
+                            resolved_target = FlowExecutorService.replace_vars(raw_target, current_path_vars)
+                            resolved_expected = FlowExecutorService.replace_vars(raw_expected, current_path_vars)
+                            resolved_cfg = {**cond_cfg, 'target': resolved_target, 'expectedValue': resolved_expected}
+                            is_e2e_flow = effective_flow_type in ['e2e', 'mobile', 'web']
+                            if cond_type in ('var_equals', 'var_not_equals', 'var_contains', 'var_is_empty', 'var_is_not_empty'):
+                                trimmed_raw = raw_target.strip()
+                                is_template_var = trimmed_raw.startswith('{{') and trimmed_raw.endswith('}}')
+                                var_key = trimmed_raw[2:-2].strip() if is_template_var else trimmed_raw
+                                found_val = _get_path_var(var_key, None) if var_key else None
+                                if found_val is not None:
+                                    actual_val = str(found_val)
+                                elif is_template_var or (
+                                    re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.\-]*', trimmed_raw or '')
+                                    and resolved_target == raw_target
+                                ):
+                                    actual_val = ""
+                                else:
+                                    actual_val = str(resolved_target)
+                                if cond_type == 'var_equals':
+                                    return (actual_val == resolved_expected), resolved_target
+                                if cond_type == 'var_not_equals':
+                                    return (actual_val != resolved_expected), resolved_target
+                                if cond_type == 'var_contains':
+                                    return (resolved_expected.lower() in actual_val.lower()), resolved_target
+                                if cond_type == 'var_is_empty':
+                                    return (not actual_val.strip()), resolved_target
+                                return bool(actual_val.strip()), resolved_target
 
-                        if is_e2e_flow and e2e_executor is None:
-                            if effective_flow_type == 'mobile':
-                                from app.services.appium_executor_service import AppiumExecutorService
-                                e2e_executor = AppiumExecutorService()
-                                await e2e_executor.start(
-                                    video_dir=video_dir if capture_video else None,
-                                    db=db,
-                                    product_id=product_id,
-                                    device_id=device_id,
-                                    allowed_device_ids=mobile_device_ids
-                                )
-                            else:
-                                from app.services.playwright_executor_service import PlaywrightExecutorService
-                                e2e_executor = PlaywrightExecutorService(headless=not visible_execution, proxy_url=dast_proxy_url)
-                                e2e_executor.schedule_id = schedule_id
-                                e2e_executor.project_id = product_id
-                                await e2e_executor.start(video_dir=video_dir if capture_video else None)
+                            if is_e2e_flow and e2e_executor is None:
+                                if effective_flow_type == 'mobile':
+                                    from app.services.appium_executor_service import AppiumExecutorService
+                                    e2e_executor = AppiumExecutorService()
+                                    await e2e_executor.start(
+                                        video_dir=video_dir if capture_video else None,
+                                        db=db,
+                                        product_id=product_id,
+                                        device_id=device_id,
+                                        allowed_device_ids=mobile_device_ids
+                                    )
+                                else:
+                                    from app.services.playwright_executor_service import PlaywrightExecutorService
+                                    e2e_executor = PlaywrightExecutorService(headless=not visible_execution, proxy_url=dast_proxy_url)
+                                    e2e_executor.schedule_id = schedule_id
+                                    e2e_executor.project_id = product_id
+                                    await e2e_executor.start(video_dir=video_dir if capture_video else None)
 
-                        cond_res = await e2e_executor.evaluate_condition(resolved_cfg) if (e2e_executor and hasattr(e2e_executor, 'evaluate_condition')) else False
-                        return cond_res, resolved_target
+                            cond_res = await e2e_executor.evaluate_condition(resolved_cfg) if (e2e_executor and hasattr(e2e_executor, 'evaluate_condition')) else False
+                            return bool(cond_res), resolved_target
+                        except Exception as eval_exc:
+                            logger.warning(f"🔀 [IF/ELSE] Error evaluating runtime condition ({cond_cfg}): {eval_exc}")
+                            return False, resolved_target
 
                     def _save_control_history(node_id_ref, node_name_lbl, api_name_lbl, status_txt, resp_txt, dur_ms, status_code_val=200, err_msg=None):
                         nonlocal flow_success_count
-                        actual_exec_type = "mobile" if effective_flow_type == 'mobile' else ("web" if effective_flow_type in ['e2e', 'web'] else "api")
-                        if effective_flow_type == 'mobile' and e2e_executor:
-                            _acq = getattr(e2e_executor, '_acquired_device_info', None) or {}
-                            _dev_obj = _acq.get('device')
-                            _dev_lbl = (getattr(_dev_obj, 'label', None) or _acq.get('device_name') or (getattr(e2e_executor, '_settings', {}) or {}).get('device_name') or '').strip()
-                            if _dev_lbl:
-                                resp_txt = f"{resp_txt} [Device: {_dev_lbl}]"
-                        hist_entry = ExecutionHistoryCreate(
-                            batch_id=f"{base_batch_id}_path_{path_number}",
-                            api_id=str(node_id_ref),
-                            api_name=api_name_lbl,
-                            project_id=p_id or product_id,
-                            flow_id=flow_meta.get('id'),
-                            node_id=str(node_id_ref),
-                            schedule_id=schedule_id,
-                            feature_name=feature_name,
-                            node_name=node_name_lbl,
-                            method=actual_exec_type.upper(),
-                            url="",
-                            status_code=status_code_val,
-                            status_text=status_txt,
-                            response_body=resp_txt,
-                            error_message=err_msg,
-                            response_time=dur_ms,
-                            environment_id=env_id,
-                            execution_type=actual_exec_type,
-                            retry_count=current_session_retry_count
-                        )
-                        HistoryService.save_batch(db, [hist_entry], user_id)
-                        if status_code_val < 400:
-                            flow_success_count += 1
+                        try:
+                            actual_exec_type = "mobile" if effective_flow_type == 'mobile' else ("web" if effective_flow_type in ['e2e', 'web'] else "api")
+                            if effective_flow_type == 'mobile' and e2e_executor:
+                                _acq = getattr(e2e_executor, '_acquired_device_info', None) or {}
+                                _dev_obj = _acq.get('device')
+                                _dev_lbl = (getattr(_dev_obj, 'label', None) or _acq.get('device_name') or (getattr(e2e_executor, '_settings', {}) or {}).get('device_name') or '').strip()
+                                if _dev_lbl:
+                                    resp_txt = f"{resp_txt} [Device: {_dev_lbl}]"
+                            hist_entry = ExecutionHistoryCreate(
+                                batch_id=f"{base_batch_id}_path_{path_number}",
+                                api_id=str(node_id_ref),
+                                api_name=str(api_name_lbl)[:255] if api_name_lbl is not None else None,
+                                project_id=p_id or product_id,
+                                flow_id=flow_meta.get('id'),
+                                node_id=str(node_id_ref),
+                                schedule_id=schedule_id,
+                                feature_name=str(feature_name)[:255] if feature_name is not None else None,
+                                node_name=str(node_name_lbl)[:255] if node_name_lbl is not None else None,
+                                method=actual_exec_type.upper(),
+                                url="",
+                                status_code=status_code_val,
+                                status_text=status_txt,
+                                response_body=resp_txt,
+                                error_message=err_msg,
+                                response_time=dur_ms,
+                                environment_id=env_id,
+                                execution_type=actual_exec_type,
+                                retry_count=current_session_retry_count
+                            )
+                            HistoryService.save_batch(db, [hist_entry], user_id)
+                            if status_code_val < 400:
+                                flow_success_count += 1
+                        except Exception as save_ctrl_err:
+                            logger.warning(f"⚠️ Could not save control node history for '{node_id_ref}': {save_ctrl_err}")
+                            try:
+                                db.rollback()
+                            except Exception:
+                                pass
 
                     def _enter_catch_for_try(tc_id_val, fail_count_start_val):
                         nonlocal path_success
@@ -688,6 +864,7 @@ class FlowExecutorService:
                     node_idx = longest_prefix_len
                     loop_runtime_state = {}
                     last_executed_node_id = None
+                    prev_active_node_id = None
                     while node_idx < len(dynamic_nodes):
                         current_id = dynamic_nodes[node_idx]
                         node_idx += 1
@@ -736,6 +913,13 @@ class FlowExecutorService:
 
                         # Runtime IF / ELSE Conditional Branching
                         if current_id in condition_branches:
+                            if schedule_id:
+                                FlowExecutorService._mark_node_active(
+                                    schedule_id,
+                                    str(current_id),
+                                    replace_node_id=prev_active_node_id,
+                                )
+                                prev_active_node_id = str(current_id)
                             cond_card = cards.get(current_id) or {}
                             cond_meta = (node_map.get(current_id) or {}).get('data') or {}
                             cond_cfg = (
@@ -757,16 +941,53 @@ class FlowExecutorService:
                                 f"IF '{resolved_target}' -> {branch_key.upper()}",
                                 cond_dur,
                             )
-                            branch_ordered = _collect_branch_nodes(
-                                condition_branches[current_id].get(branch_key, []),
-                                [x for x in dynamic_nodes[:node_idx] if not isinstance(x, tuple)],
+                            in_scoped_control_block = any(
+                                isinstance(x, tuple) and x[0] in ("__LOOP_STEP__", "__TRY_CATCH_END__")
+                                for x in dynamic_nodes[node_idx:]
                             )
-                            if branch_ordered:
-                                dynamic_nodes[node_idx:node_idx] = branch_ordered
+                            if current_id in forced_branch_choices and forced_branch_choices[current_id][0] == branch_key:
+                                chosen_branch_path = list(forced_branch_choices[current_id][1])
+                                resolved_branch_choices[current_id] = (branch_key, chosen_branch_path)
+                                if chosen_branch_path:
+                                    dynamic_nodes[node_idx:node_idx] = chosen_branch_path
+                            elif in_scoped_control_block:
+                                branch_ordered = _collect_branch_nodes(
+                                    condition_branches[current_id].get(branch_key, []),
+                                    {current_id},
+                                )
+                                if branch_ordered:
+                                    dynamic_nodes[node_idx:node_idx] = branch_ordered
+                            else:
+                                branch_paths = _expand_branch_paths(
+                                    condition_branches[current_id].get(branch_key, []),
+                                    {current_id},
+                                )
+                                if branch_paths:
+                                    primary_branch = branch_paths[0]
+                                    resolved_branch_choices[current_id] = (branch_key, primary_branch)
+                                    dynamic_nodes[node_idx:node_idx] = primary_branch
+                                    for alt_branch in branch_paths[1:]:
+                                        if total_paths_scheduled < MAX_DYNAMIC_PATHS:
+                                            alt_forced = {
+                                                **resolved_branch_choices,
+                                                current_id: (branch_key, alt_branch),
+                                            }
+                                            pending_paths.append((next_path_number, list(path_nodes), alt_forced))
+                                            next_path_number += 1
+                                            total_paths_scheduled += 1
+                                else:
+                                    logger.info(f"🔀 [IF/ELSE] Branch {branch_key.upper()} has no connected downstream nodes for '{current_id}'.")
                             continue
 
                         # Runtime LOOP (REPEAT / FOR EACH / WHILE)
                         if current_id in loop_branches:
+                            if schedule_id:
+                                FlowExecutorService._mark_node_active(
+                                    schedule_id,
+                                    str(current_id),
+                                    replace_node_id=prev_active_node_id,
+                                )
+                                prev_active_node_id = str(current_id)
                             loop_card = cards.get(current_id) or {}
                             loop_meta = (node_map.get(current_id) or {}).get('data') or {}
                             loop_cfg = (
@@ -862,6 +1083,13 @@ class FlowExecutorService:
 
                         # Runtime TRY / CATCH Block
                         if current_id in try_catch_branches:
+                            if schedule_id:
+                                FlowExecutorService._mark_node_active(
+                                    schedule_id,
+                                    str(current_id),
+                                    replace_node_id=prev_active_node_id,
+                                )
+                                prev_active_node_id = str(current_id)
                             tc_card = cards.get(current_id) or {}
                             logger.info(f"🛡️ [TRY/CATCH] Entering TRY block for '{tc_card.get('name', 'Try/Catch')}'")
                             _save_control_history(
@@ -913,6 +1141,13 @@ class FlowExecutorService:
                         # Execute Card for this Node
                         card = cards.get(current_id)
                         if card:
+                            if schedule_id:
+                                FlowExecutorService._mark_node_active(
+                                    schedule_id,
+                                    str(current_id),
+                                    replace_node_id=prev_active_node_id,
+                                )
+                                prev_active_node_id = str(current_id)
                             api_calls = card.get('apiCalls', [])
                             e2e_steps = card.get('e2eSteps', [])
                             
@@ -931,12 +1166,16 @@ class FlowExecutorService:
                                 for a in api_calls: all_steps.append({'data': a, 'type': 'api'})
 
                             for e in e2e_steps:
-                                if e.get('type') == 'api_request':
-                                    props = e.get('properties', {})
+                                if e.get('type') in ('api_request', 'api_call'):
+                                    props = e.get('properties', {}) or {}
                                     headers_val = props.get('headers', [])
                                     if isinstance(headers_val, str):
                                         try: headers_val = json.loads(headers_val)
                                         except: headers_val = []
+                                    params_val = props.get('params', [])
+                                    if isinstance(params_val, str):
+                                        try: params_val = json.loads(params_val)
+                                        except: params_val = []
                                     assertions_val = props.get('assertions', [])
                                     if isinstance(assertions_val, str):
                                         try: assertions_val = json.loads(assertions_val)
@@ -951,6 +1190,7 @@ class FlowExecutorService:
                                         'method': props.get('method', 'GET'),
                                         'url': props.get('url', ''),
                                         'headers': headers_val,
+                                        'params': params_val,
                                         'body': props.get('body', ''),
                                         'assertions': assertions_val,
                                         'parallel': False,
@@ -960,6 +1200,8 @@ class FlowExecutorService:
                                     all_steps.append({'data': api_data, 'type': 'api'})
                                 elif e.get('type') in ['db_query', 'database', 'sql_query']:
                                     all_steps.append({'data': e, 'type': 'db_query'})
+                                elif e.get('type') in ['message_queue', 'queue']:
+                                    all_steps.append({'data': e, 'type': 'message_queue'})
                                 else:
                                     all_steps.append({'data': e, 'type': 'e2e'})
 
@@ -997,6 +1239,8 @@ class FlowExecutorService:
                                 url = ""
                                 method = ""
 
+                                attempt = 0 # Ensure attempt is defined for all flow types before logging history
+
                                 try:
                                     if step_type in ['db_query', 'database']:
                                         try:
@@ -1020,8 +1264,17 @@ class FlowExecutorService:
                                             assertion_results = db_res['assertions']
                                             assertions_passed = db_res['assertions_passed']
                                             if db_res.get('extracted'):
-                                                final_variables.update(db_res['extracted'])
-                                                current_path_vars.update(db_res['extracted'])
+                                                norm_db_ext = {}
+                                                for dk, dv in db_res['extracted'].items():
+                                                    ndk = str(dk).strip().upper()
+                                                    if ndk and dv is not None:
+                                                        norm_db_ext[ndk] = json.dumps(dv, ensure_ascii=False) if isinstance(dv, (dict, list)) else str(dv)
+                                                if norm_db_ext:
+                                                    with execution_lock:
+                                                        final_variables.update(norm_db_ext)
+                                                        current_path_vars.update(norm_db_ext)
+                                                    from app.services.extraction_engine import persist_extracted_vars
+                                                    persist_extracted_vars(norm_db_ext, db=db, product_id=persist_project_id, env_id=env_id)
                                         except Exception as db_err:
                                             logger.error(f"FATAL: DB Execution Error: {str(db_err)}")
                                             resp_status = 500
@@ -1047,23 +1300,35 @@ class FlowExecutorService:
                                             assertion_results = mq_res.get('assertion_results', [])
                                             assertions_passed = mq_res.get('assertions_passed', True)
                                             if mq_res.get('extracted'):
-                                                final_variables.update(mq_res['extracted'])
-                                                current_path_vars.update(mq_res['extracted'])
+                                                norm_mq_ext = {}
+                                                for mk, mv in mq_res['extracted'].items():
+                                                    nmk = str(mk).strip().upper()
+                                                    if nmk and mv is not None:
+                                                        norm_mq_ext[nmk] = json.dumps(mv, ensure_ascii=False) if isinstance(mv, (dict, list)) else str(mv)
+                                                if norm_mq_ext:
+                                                    with execution_lock:
+                                                        final_variables.update(norm_mq_ext)
+                                                        current_path_vars.update(norm_mq_ext)
+                                                    from app.services.extraction_engine import persist_extracted_vars
+                                                    persist_extracted_vars(norm_mq_ext, db=db, product_id=persist_project_id, env_id=env_id)
                                         except Exception as mq_err:
                                             logger.error(f"FATAL: MQ Execution Error: {str(mq_err)}")
                                             resp_status = 500
                                             resp_reason = "MQ Error"
                                             resp_text = str(mq_err)
                                             final_error_message = str(mq_err)
-                                            
-                                    attempt = 0 # Ensure attempt is defined for all flow types before logging history
-                                    
-                                    if step_type == 'e2e':
+                                    elif step_type == 'e2e':
                                         try:
                                             if not e2e_executor:
                                                 if effective_flow_type == 'mobile':
                                                     from app.services.appium_executor_service import AppiumExecutorService
                                                     e2e_executor = AppiumExecutorService()
+                                                    e2e_executor.set_variable_context(
+                                                        variables=current_path_vars,
+                                                        db=db,
+                                                        product_id=persist_project_id,
+                                                        env_id=env_id,
+                                                    )
                                                     await e2e_executor.start(
                                                         video_dir=video_dir if capture_video else None,
                                                         db=db,
@@ -1075,9 +1340,20 @@ class FlowExecutorService:
                                                     from app.services.playwright_executor_service import PlaywrightExecutorService
                                                     e2e_executor = PlaywrightExecutorService(headless=not visible_execution, proxy_url=dast_proxy_url)
                                                     await e2e_executor.start(video_dir=video_dir if capture_video else None)
-                                            # Resolve variables in E2E step data
-                                            step_data_str = json.dumps(step_data)
-                                            resolved_step_data = json.loads(FlowExecutorService.replace_vars(step_data_str, current_path_vars))
+                                            elif hasattr(e2e_executor, 'set_variable_context'):
+                                                e2e_executor.set_variable_context(
+                                                    variables=current_path_vars,
+                                                    db=db,
+                                                    product_id=persist_project_id,
+                                                    env_id=env_id,
+                                                )
+
+                                            from app.services.variable_resolver import replace_vars_in_data
+                                            e2e_step_type = step_data.get('type')
+                                            skip_e2e_keys = {'extracts', 'extractions', 'variable', 'variable_name', 'target_variable', 'var_name'}
+                                            if e2e_step_type in ('extract', 'extract_text', 'getText', 'getAttribute'):
+                                                skip_e2e_keys.add('value')
+                                            resolved_step_data = replace_vars_in_data(copy.deepcopy(step_data), current_path_vars, skip_keys=skip_e2e_keys)
                                             
                                             # Preserve original unresolved properties for healing
                                             resolved_step_data['_original_properties'] = step_data.get('properties', {})
@@ -1112,6 +1388,27 @@ class FlowExecutorService:
                                             resp_reason = resp['reason']
                                             resp_text = resp['text']
                                             healed_selector = resp.get('healed_selector')
+
+                                            # Propagate and persist extracted / generated variables from UI/Mobile/Web steps
+                                            e2e_extracted = {}
+                                            if isinstance(resp.get('extracted'), dict):
+                                                for ek, ev in resp['extracted'].items():
+                                                    nek = str(ek or '').strip().upper()
+                                                    if nek and ev is not None:
+                                                        e2e_extracted[nek] = json.dumps(ev, ensure_ascii=False) if isinstance(ev, (dict, list)) else str(ev)
+                                            elif resp.get('extracted_value') is not None:
+                                                e_props = step_data.get('properties') or {}
+                                                raw_evar = e_props.get('variable') or e_props.get('variable_name') or e_props.get('target_variable') or e_props.get('var_name') or e_props.get('value') or ''
+                                                nek = str(raw_evar).strip().upper()
+                                                if nek:
+                                                    ev = resp['extracted_value']
+                                                    e2e_extracted[nek] = json.dumps(ev, ensure_ascii=False) if isinstance(ev, (dict, list)) else str(ev)
+                                            if e2e_extracted and resp_status < 400:
+                                                with execution_lock:
+                                                    current_path_vars.update(e2e_extracted)
+                                                    final_variables.update(e2e_extracted)
+                                                from app.services.extraction_engine import persist_extracted_vars
+                                                persist_extracted_vars(e2e_extracted, db=db, product_id=persist_project_id, env_id=env_id)
                                             
                                             method = "BROWSER"
                                             url = step_data.get('properties', {}).get('value', '') or step_data.get('properties', {}).get('selector', '')
@@ -1177,9 +1474,10 @@ class FlowExecutorService:
                                                         else: mapping.update(h)
                                                 headers_raw = mapping
                                             
-                                            headers_json_str = json.dumps(headers_raw)
-                                            headers = json.loads(FlowExecutorService.replace_vars(headers_json_str, current_path_vars))
-                                            headers = {str(k): str(v) for k, v in headers.items() if k.lower() not in ['content-length', 'host']} 
+                                            from app.services.variable_resolver import replace_vars_in_data
+                                            headers = replace_vars_in_data(headers_raw, current_path_vars)
+                                            if not isinstance(headers, dict): headers = {}
+                                            headers = {str(k): str(v) for k, v in headers.items() if str(k).lower() not in ['content-length', 'host']} 
                                             
                                             headers_lower = {k.lower(): v for k, v in headers.items()}
                                             if "accept" not in headers_lower:
@@ -1198,8 +1496,7 @@ class FlowExecutorService:
                                                         else: mapping.update(p)
                                                 params_raw = mapping
                                             
-                                            params_json_str = json.dumps(params_raw)
-                                            params = json.loads(FlowExecutorService.replace_vars(params_json_str, current_path_vars))
+                                            params = replace_vars_in_data(params_raw, current_path_vars)
                                             if not isinstance(params, dict): params = {}
                                             params = {str(k): str(v) for k, v in params.items() if v is not None}
 
@@ -1315,14 +1612,16 @@ class FlowExecutorService:
                                                             resp_json = None
 
                                                     # --- Assertions (delegated to assertion_engine) ---
+                                                    from app.services.variable_resolver import replace_vars_in_data
                                                     assertions_raw = step_data.get('assertions', [])
+                                                    resolved_assertions = replace_vars_in_data(assertions_raw, current_path_vars) if assertions_raw else []
                                                     has_status_assertion = any(
                                                         (a.get('source') or a.get('type') or '').lower() in ('statuscode', 'status', 'status_code')
-                                                        for a in assertions_raw if isinstance(a, dict)
+                                                        for a in resolved_assertions if isinstance(a, dict)
                                                     )
-                                                    if assertions_raw:
+                                                    if resolved_assertions:
                                                         assertion_results, assertions_passed = evaluate_all_assertions(
-                                                            assertions_raw, resp_status, resp_headers,
+                                                            resolved_assertions, resp_status, resp_headers,
                                                             resp_json, resp_text, duration
                                                         )
                                                     else:
@@ -1350,12 +1649,18 @@ class FlowExecutorService:
                                                         await asyncio.sleep(1)
                                                         
                                             # --- Extraction (delegated to extraction_engine) ---
-                                            extracts = step_data.get('extracts', [])
+                                            extracts = list(step_data.get('extracts') or []) + list(step_data.get('extractions') or [])
+                                            step_api_id = str(step_data.get('id') or '')
+                                            if step_api_id:
+                                                for v_key, v_entry in list(current_path_vars.items()):
+                                                    if isinstance(v_entry, dict) and v_entry.get('type') == 'json' and v_entry.get('json_path') and str(v_entry.get('api_id') or '') == step_api_id:
+                                                        extracts.append({'source': 'body', 'property': v_entry['json_path'], 'variable': v_key})
                                             if extracts and not final_error_message:
                                                 extracted = process_extractions(
                                                     extracts, resp_headers, resp_json,
                                                     current_path_vars, lock=execution_lock,
-                                                    db=db, product_id=product_id, env_id=env_id
+                                                    db=db, product_id=persist_project_id, env_id=env_id,
+                                                    resp_status=resp_status, resp_text=resp_text
                                                 )
                                                 final_variables.update(extracted)
                                 except Exception as outer_ex:
@@ -1511,6 +1816,9 @@ class FlowExecutorService:
                             except Exception as loop_ex:
                                 logger.error(f"Critical error in execution loop: {loop_ex}")
 
+                    if prev_active_node_id:
+                        FlowExecutorService._mark_node_inactive(schedule_id, prev_active_node_id)
+                        prev_active_node_id = None
 
                     # Finalize Video Recording PER PATH
                     if e2e_executor:
@@ -1575,19 +1883,75 @@ class FlowExecutorService:
                                     HistoryService.update_video_url_by_batch(db, batch_id, video_url)
                         except Exception as ve:
                             logger.warning(f"Video finalize failed for path: {ve}")
+                        finally:
+                            if effective_flow_type != 'mobile':
+                                e2e_executor = None
+
+                while pending_paths:
+                    p_num, p_nodes, p_forced = pending_paths.pop(0)
+                    if FlowExecutorService._is_execution_cancelled(schedule_id):
+                        logger.info(f"🛑 Execution {schedule_id} cancelled by user. Stopping before path {p_num}.")
+                        break
+                    try:
+                        await _execute_path_entry(p_num, p_nodes, p_forced)
+                    except Exception as path_err:
+                        import traceback as _tb
+                        logger.error(f"❌ [PATH {p_num}] Unhandled error in scenario path: {path_err}\n{_tb.format_exc()}")
+                        flow_fail_count += 1
+                        flow_failed = True
+                        FlowExecutorService._clear_active_nodes(schedule_id)
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
+                        try:
+                            actual_exec_type = "mobile" if effective_flow_type == 'mobile' else ("web" if effective_flow_type in ['e2e', 'web'] else "api")
+                            err_hist = ExecutionHistoryCreate(
+                                batch_id=f"{base_batch_id}_path_{p_num}",
+                                api_id="path_error",
+                                api_name=f"Scenario Path {p_num} Error"[:255],
+                                project_id=p_id or product_id,
+                                flow_id=flow_meta.get('id'),
+                                node_id=None,
+                                schedule_id=schedule_id,
+                                feature_name=str(feature_name)[:255] if feature_name is not None else None,
+                                node_name=str(feature_name)[:255] if feature_name is not None else None,
+                                method=actual_exec_type.upper(),
+                                url="",
+                                status_code=500,
+                                status_text="Path Error",
+                                response_body=str(path_err)[:1000],
+                                error_message=str(path_err)[:1000],
+                                response_time=0,
+                                environment_id=env_id,
+                                execution_type=actual_exec_type,
+                                retry_count=current_session_retry_count,
+                            )
+                            HistoryService.save_batch(db, [err_hist], user_id)
+                        except Exception as hist_save_err:
+                            logger.warning(f"Could not save path error history for path {p_num}: {hist_save_err}")
+                        if effective_flow_type != 'mobile' and e2e_executor:
+                            try:
+                                await e2e_executor.stop()
+                            except Exception:
+                                pass
+                            e2e_executor = None
 
             # asyncio.run() is thread-safe in Python 3.7+ and creates its own
             # isolated event loop per call — safe to call from multiple threads.
             async def run_paths_wrapper():
+                nonlocal e2e_executor
                 try:
                     await run_paths()
                 finally:
-                    if effective_flow_type == 'mobile' and e2e_executor:
+                    FlowExecutorService._clear_active_nodes(schedule_id)
+                    if e2e_executor:
                         try:
-                            logger.info("📱 [Mobile] Stopping Appium session after all paths completed.")
+                            logger.info(f"🛑 Stopping {effective_flow_type} executor session after all paths completed.")
                             await e2e_executor.stop()
                         except Exception as stop_err:
-                            logger.warning(f"Error stopping Appium executor: {stop_err}")
+                            logger.warning(f"Error stopping executor: {stop_err}")
+                        e2e_executor = None
 
             asyncio.run(run_paths_wrapper())
 
@@ -1653,7 +2017,7 @@ class FlowExecutorService:
                 except Exception:
                     pass
             db.rollback()
-            return 0, 0
+            return flow_success_count, max(flow_fail_count, 1)
 
     @staticmethod
     def _select_executable_flow(flows: list, target_type: str):
@@ -1756,7 +2120,9 @@ class FlowExecutorService:
                 "value": v.value,
                 "type": getattr(v, "type", "static"),
                 "faker_type": getattr(v, "faker_type", None),
-                "faker_options": getattr(v, "faker_options", {})
+                "faker_options": getattr(v, "faker_options", {}),
+                "api_id": getattr(v, "api_id", None),
+                "json_path": getattr(v, "json_path", None),
             }
             
         for v in env_vars:
@@ -1765,7 +2131,9 @@ class FlowExecutorService:
                 "value": v.value,
                 "type": getattr(v, "type", "static"),
                 "faker_type": getattr(v, "faker_type", None),
-                "faker_options": getattr(v, "faker_options", {})
+                "faker_options": getattr(v, "faker_options", {}),
+                "api_id": getattr(v, "api_id", None),
+                "json_path": getattr(v, "json_path", None),
             }
             
         logger.info(f"    ✅ Total Merged Variables: {len(variables)} keys: {list(variables.keys())}")
@@ -1830,7 +2198,7 @@ class FlowExecutorService:
                     logger.info(f"  📂 [PARALLEL] Feature Run {idx+1}/{max_workers} STARTED: {feature.name} (ID: {feature.id}, device_id={target_device_id}) at t={start_t:.2f}")
                     s, f = FlowExecutorService.execute_flow_logic(
                         thread_db, latest_flow, feature.product_id, env_id, company_id, 
-                        variables.copy(), feature_name=feature.name, schedule_id=schedule_id, 
+                        copy.deepcopy(variables), feature_name=feature.name, schedule_id=schedule_id, 
                         user_id=user_id, capture_video=capture_video, capture_screenshot=capture_screenshot, 
                         flow_type=flow_type, visible_execution=visible_execution, dataset_row=dataset_row,
                         failed_item_ids=failed_item_ids, device_id=target_device_id,
@@ -1968,7 +2336,7 @@ class FlowExecutorService:
                     try:
                         return FlowExecutorService.execute_flow_logic(
                             thread_db, flow_meta, product_id, env_id, company_id,
-                            variables.copy(), feature_name=feature_name, schedule_id=schedule_id,
+                            copy.deepcopy(variables), feature_name=feature_name, schedule_id=schedule_id,
                             user_id=user_id, capture_video=capture_video, capture_screenshot=capture_screenshot,
                             flow_type=flow_type, visible_execution=visible_execution, dataset_row=dataset_row,
                             failed_item_ids=failed_item_ids, device_id=target_devices[idx],
@@ -2019,7 +2387,7 @@ class FlowExecutorService:
                 try:
                     s, f = FlowExecutorService.execute_flow_logic(
                         thread_db, flow_meta, product_id, env_id, company_id, 
-                        variables.copy(), feature_name=feature_name, schedule_id=schedule_id, 
+                        copy.deepcopy(variables), feature_name=feature_name, schedule_id=schedule_id, 
                         user_id=user_id, capture_video=capture_video, capture_screenshot=capture_screenshot, 
                         flow_type=flow_type, visible_execution=visible_execution, dataset_row=dataset_row,
                         failed_item_ids=failed_item_ids
@@ -2089,7 +2457,7 @@ class FlowExecutorService:
                         return f_success, f_fail
                     s, f = FlowExecutorService.execute_flow_logic(
                         thread_db, latest_flow, product_id, env_id, company_id, 
-                        variables.copy(),
+                        copy.deepcopy(variables),
                         feature_name=feature['name'], schedule_id=schedule_id, user_id=user_id,
                         capture_video=capture_video, capture_screenshot=capture_screenshot,
                         flow_type=resolved_ft or flow_type, visible_execution=visible_execution, dataset_row=dataset_row,

@@ -56,23 +56,35 @@ class VariableService:
             Variable.project_id == var.project_id,
             Variable.environment_id == var.environment_id,
         )
+        if var.suite_id:
+            query = query.filter(Variable.suite_id == var.suite_id)
+        else:
+            query = query.filter((Variable.suite_id == None) | (Variable.suite_id == ""))
         existing_list = query.all()
 
         if existing_list:
-            target = next((x for x in existing_list if x.suite_id == var.suite_id), existing_list[0])
+            target = existing_list[0]
             # If secret variable and incoming value is empty or masked, preserve existing value
             if var.type == "secret" and (not var.value or var.value.strip() in ("", "••••••••", "••••••••••••", "********")):
                 pass
             else:
                 target.value = var.value
-            target.type = var.type
-            target.faker_type = var.faker_type
-            target.faker_options = var.faker_options
-            target.json_path = var.json_path
-            target.api_id = var.api_id
-            target.suite_id = var.suite_id
+            if var.type == "extracted" and target.type in ("secret", "json", "faker"):
+                pass
+            else:
+                target.type = var.type
+            if var.faker_type is not None:
+                target.faker_type = var.faker_type
+            if var.faker_options is not None:
+                target.faker_options = var.faker_options
+            if var.json_path is not None:
+                target.json_path = var.json_path
+            if var.api_id is not None:
+                target.api_id = var.api_id
+            if var.suite_id is not None:
+                target.suite_id = var.suite_id
             target.updated_at = func.now()
-            # Clean up any duplicate rows with the same name in this environment
+            # Clean up duplicate rows with the same name/scope in this environment
             for other in existing_list:
                 if other.id != target.id:
                     db.delete(other)
@@ -151,8 +163,9 @@ class VariableService:
     def delete_by_name(
         db: Session, name: str, project_id: int, environment_id: Optional[int] = None, suite_id: Optional[str] = None
     ):
+        normalized_name = (name or "").strip().upper()
         query = db.query(Variable).filter(
-            Variable.name == name, Variable.project_id == project_id
+            Variable.name == normalized_name, Variable.project_id == project_id
         )
 
         if environment_id is not None:
