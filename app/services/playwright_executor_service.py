@@ -1,6 +1,7 @@
 import logging
 import json
 import re
+import base64
 import time as _time
 from playwright.async_api import async_playwright
 import playwright_stealth
@@ -1773,8 +1774,10 @@ class PlaywrightExecutorService:
         return step_result
 
     async def evaluate_condition(self, cond_cfg: dict) -> bool:
-        """Avalia uma condição na página atual sem falhar o fluxo."""
+        """Avalia uma condição na página atual (incluindo iframes) sem falhar o fluxo."""
+        self._last_condition_detail = {}
         if not self._page or not isinstance(cond_cfg, dict):
+            self._last_condition_detail = {"reason": "Página não iniciada"}
             return False
         cond_type = str(cond_cfg.get("conditionType") or "text_present").lower()
         target = str(cond_cfg.get("target") or "").strip()
@@ -1784,81 +1787,186 @@ class PlaywrightExecutorService:
         except (ValueError, TypeError):
             timeout_ms = 3000
         if not target:
+            self._last_condition_detail = {"reason": "Alvo vazio", "current_url": str(self._page.url or "")}
             return False
 
         def _pw_sel(t: str) -> str:
             return f"xpath={t}" if t.startswith("//") or t.startswith("(") else t
 
+        def _norm_ws(s: str) -> str:
+            return re.sub(r"\s+", " ", str(s or "")).strip().lower()
+
+        def _iter_scopes():
+            scopes = [self._page]
+            try:
+                for fr in getattr(self._page, "frames", []) or []:
+                    if fr and fr not in scopes:
+                        scopes.append(fr)
+            except Exception:
+                pass
+            return scopes
+
+        norm_target = _norm_ws(target)
         deadline = asyncio.get_event_loop().time() + max(0.3, timeout_ms / 1000.0)
+        last_actual = ""
         while True:
+            current_url = str(getattr(self._page, "url", "") or "")
             try:
                 if cond_type in ("text_present", "text_not_present"):
                     found = False
-                    try:
-                        loc = self._page.get_by_text(target, exact=False).first
-                        found = await loc.is_visible()
-                    except Exception:
-                        found = False
-                    if not found:
+                    for scope in _iter_scopes():
                         try:
-                            body_text = await self._page.inner_text("body")
-                            found = target.lower() in (body_text or "").lower()
+                            loc = scope.get_by_text(target, exact=False)
+                            cnt = min(await loc.count(), 8)
+                            for i in range(cnt):
+                                if await loc.nth(i).is_visible():
+                                    found = True
+                                    last_actual = target
+                                    break
+                        except Exception:
+                            pass
+                        if found:
+                            break
+                        try:
+                            body_text = await scope.inner_text("body")
+                            if norm_target in _norm_ws(body_text):
+                                found = True
+                                last_actual = target
+                                break
+                            elif body_text and not last_actual:
+                                last_actual = str(body_text).strip()[:160]
+                        except Exception:
+                            pass
+                        try:
+                            input_matched = await scope.evaluate(
+                                """(needle) => {
+                                    const n = (needle || '').toLowerCase();
+                                    const els = document.querySelectorAll('input, textarea, [aria-label]');
+                                    for (const el of els) {
+                                        const v = (el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                                        if (v && v.includes(n)) return true;
+                                    }
+                                    return false;
+                                }""",
+                                norm_target,
+                            )
+                            if input_matched:
+                                found = True
+                                last_actual = target
+                                break
                         except Exception:
                             pass
                     if cond_type == "text_present" and found:
+                        self._last_condition_detail = {
+                            "current_url": current_url,
+                            "actual_value": last_actual or target,
+                            "reason": f"Texto '{target}' encontrado na página",
+                        }
                         return True
                     if cond_type == "text_not_present" and not found:
+                        self._last_condition_detail = {
+                            "current_url": current_url,
+                            "actual_value": last_actual,
+                            "reason": f"Texto '{target}' ausente na página",
+                        }
                         return True
                 elif cond_type in ("selector_exists", "selector_not_exists"):
                     visible = False
-                    try:
-                        loc = self._page.locator(_pw_sel(target)).first
-                        visible = await loc.is_visible()
-                    except Exception:
-                        visible = False
+                    for scope in _iter_scopes():
+                        try:
+                            loc = scope.locator(_pw_sel(target))
+                            cnt = min(await loc.count(), 8)
+                            for i in range(cnt):
+                                if await loc.nth(i).is_visible():
+                                    visible = True
+                                    last_actual = "visible"
+                                    break
+                        except Exception:
+                            pass
+                        if visible:
+                            break
                     if cond_type == "selector_exists" and visible:
+                        self._last_condition_detail = {
+                            "current_url": current_url,
+                            "actual_value": "visible",
+                            "reason": f"Seletor '{target}' visível",
+                        }
                         return True
                     if cond_type == "selector_not_exists" and not visible:
+                        self._last_condition_detail = {
+                            "current_url": current_url,
+                            "actual_value": "not_visible",
+                            "reason": f"Seletor '{target}' não visível",
+                        }
                         return True
                 elif cond_type in ("element_enabled", "element_disabled"):
-                    try:
-                        loc = self._page.locator(_pw_sel(target)).first
-                        if await loc.count() > 0:
-                            is_enabled = await loc.is_enabled()
-                            if cond_type == "element_enabled" and is_enabled:
-                                return True
-                            if cond_type == "element_disabled" and not is_enabled:
-                                return True
-                    except Exception:
-                        pass
+                    for scope in _iter_scopes():
+                        try:
+                            loc = scope.locator(_pw_sel(target)).first
+                            if await loc.count() > 0:
+                                is_enabled = await loc.is_enabled()
+                                last_actual = "enabled" if is_enabled else "disabled"
+                                if cond_type == "element_enabled" and is_enabled:
+                                    self._last_condition_detail = {"current_url": current_url, "actual_value": last_actual, "reason": "Elemento habilitado"}
+                                    return True
+                                if cond_type == "element_disabled" and not is_enabled:
+                                    self._last_condition_detail = {"current_url": current_url, "actual_value": last_actual, "reason": "Elemento desabilitado"}
+                                    return True
+                                break
+                        except Exception:
+                            pass
                 elif cond_type in ("element_checked", "element_not_checked"):
-                    try:
-                        loc = self._page.locator(_pw_sel(target)).first
-                        if await loc.count() > 0:
-                            is_checked = await loc.is_checked()
-                            if cond_type == "element_checked" and is_checked:
-                                return True
-                            if cond_type == "element_not_checked" and not is_checked:
-                                return True
-                    except Exception:
-                        pass
+                    for scope in _iter_scopes():
+                        try:
+                            loc = scope.locator(_pw_sel(target)).first
+                            if await loc.count() > 0:
+                                is_checked = await loc.is_checked()
+                                last_actual = "checked" if is_checked else "unchecked"
+                                if cond_type == "element_checked" and is_checked:
+                                    self._last_condition_detail = {"current_url": current_url, "actual_value": last_actual, "reason": "Elemento marcado"}
+                                    return True
+                                if cond_type == "element_not_checked" and not is_checked:
+                                    self._last_condition_detail = {"current_url": current_url, "actual_value": last_actual, "reason": "Elemento desmarcado"}
+                                    return True
+                                break
+                        except Exception:
+                            pass
                 elif cond_type in ("element_text_equals", "element_text_contains"):
-                    try:
-                        loc = self._page.locator(_pw_sel(target)).first
-                        if await loc.count() > 0:
-                            actual_text = (await loc.inner_text() or "").strip()
-                            if cond_type == "element_text_equals" and actual_text == expected_value:
-                                return True
-                            if cond_type == "element_text_contains" and expected_value.lower() in actual_text.lower():
-                                return True
-                    except Exception:
-                        pass
+                    for scope in _iter_scopes():
+                        try:
+                            loc = scope.locator(_pw_sel(target)).first
+                            if await loc.count() > 0:
+                                actual_text = ""
+                                try:
+                                    actual_text = (await loc.inner_text() or "").strip()
+                                except Exception:
+                                    actual_text = ""
+                                if not actual_text:
+                                    try:
+                                        actual_text = (await loc.input_value() or "").strip()
+                                    except Exception:
+                                        try:
+                                            actual_text = (await loc.text_content() or "").strip()
+                                        except Exception:
+                                            actual_text = ""
+                                last_actual = actual_text
+                                if cond_type == "element_text_equals" and _norm_ws(actual_text) == _norm_ws(expected_value):
+                                    self._last_condition_detail = {"current_url": current_url, "actual_value": actual_text, "reason": f"Texto '{actual_text}' igual a '{expected_value}'"}
+                                    return True
+                                if cond_type == "element_text_contains" and _norm_ws(expected_value) in _norm_ws(actual_text):
+                                    self._last_condition_detail = {"current_url": current_url, "actual_value": actual_text, "reason": f"Texto '{actual_text}' contém '{expected_value}'"}
+                                    return True
+                                break
+                        except Exception:
+                            pass
                 elif cond_type in ("url_contains", "url_not_contains"):
-                    current_url = str(self._page.url or "")
+                    last_actual = current_url
                     matched = target.lower() in current_url.lower()
                     if cond_type == "url_contains" and matched:
+                        self._last_condition_detail = {"current_url": current_url, "actual_value": current_url, "reason": f"URL contém '{target}'"}
                         return True
                     if cond_type == "url_not_contains" and not matched:
+                        self._last_condition_detail = {"current_url": current_url, "actual_value": current_url, "reason": f"URL não contém '{target}'"}
                         return True
             except Exception as eval_err:
                 logger.debug(f"🔀 [Playwright IF] Check attempt notice: {eval_err}")
@@ -1867,7 +1975,23 @@ class PlaywrightExecutorService:
                 break
             await asyncio.sleep(0.3)
 
+        self._last_condition_detail = {
+            "current_url": str(getattr(self._page, "url", "") or ""),
+            "actual_value": last_actual,
+            "reason": f"Condição '{cond_type}' falsa após {timeout_ms}ms (alvo: '{target}')",
+        }
         return False
+
+    async def capture_screenshot_b64(self) -> str | None:
+        """Captura screenshot da página atual em base64 para diagnóstico ao vivo."""
+        if not self._page:
+            return None
+        try:
+            raw = await self._page.screenshot(type="jpeg", quality=70)
+            return base64.b64encode(raw).decode("utf-8") if raw else None
+        except Exception as err:
+            logger.debug(f"📸 [Playwright IF] Screenshot warning: {err}")
+            return None
 
     async def get_video_path(self):
         """Returns the path to the recorded video if recording was enabled."""

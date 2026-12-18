@@ -49,6 +49,15 @@ class FlowService:
         return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
     @staticmethod
+    def _pick_condition_config(primary_cfg, fallback_cfg):
+        """Prefer a conditionConfig with a non-empty target so empty drafts never shadow saved rules."""
+        if isinstance(primary_cfg, dict) and str(primary_cfg.get("target") or "").strip():
+            return primary_cfg
+        if isinstance(fallback_cfg, dict) and str(fallback_cfg.get("target") or "").strip():
+            return fallback_cfg
+        return primary_cfg or fallback_cfg
+
+    @staticmethod
     def _build_current_snapshot(db: Session, flow: FlowDB) -> dict:
         node_rows = db.query(FlowNodeDB).filter(FlowNodeDB.flow_id == flow.id).all()
         edge_rows = db.query(FlowEdgeDB).filter(FlowEdgeDB.flow_id == flow.id).all()
@@ -126,6 +135,12 @@ class FlowService:
                 else:
                     node_type = "api"
 
+            ndata_cond = ndata.get("conditionConfig")
+            env_cond = raw_env.get("__conditionConfig")
+            resolved_cond_cfg = FlowService._pick_condition_config(env_cond, ndata_cond)
+            if resolved_cond_cfg and isinstance(ndata, dict):
+                ndata["conditionConfig"] = resolved_cond_cfg
+
             card_data[c.node_id] = {
                 "name": c.name or ndata.get("name") or c.node_id,
                 "color": c.color or ndata.get("color") or "#10b981",
@@ -137,7 +152,7 @@ class FlowService:
                 "e2eSteps": steps,
                 "dbQueries": c.db_queries or [],
                 "messageQueues": c.message_queues or [],
-                "conditionConfig": ndata.get("conditionConfig") or raw_env.get("__conditionConfig"),
+                "conditionConfig": resolved_cond_cfg,
                 "loopConfig": ndata.get("loopConfig") or raw_env.get("__loopConfig"),
                 "tryCatchConfig": ndata.get("tryCatchConfig") or raw_env.get("__tryCatchConfig"),
                 "envData": clean_env,
@@ -1168,8 +1183,9 @@ class FlowService:
             "id": n.client_id,
             "type": n.type,
             "position": {"x": n.position_x, "y": n.position_y},
-            "data": n.data
+            "data": dict(n.data) if isinstance(n.data, dict) else n.data
         } for n in flow.flow_nodes]
+        nodes_by_id = {n_obj["id"]: n_obj for n_obj in nodes}
 
         edges = []
         for e in flow.flow_edges:
@@ -1223,8 +1239,13 @@ class FlowService:
                 elif c.message_queues: node_type = "queue"
                 else: node_type = "api"
 
-            node_data_obj = next((n.data for n in flow.flow_nodes if n.client_id == c.node_id and isinstance(n.data, dict)), {})
-            cond_cfg = node_data_obj.get("conditionConfig") or (c.env_data.get("__conditionConfig") if isinstance(c.env_data, dict) else None)
+            node_data_obj = nodes_by_id.get(c.node_id, {}).get("data")
+            if not isinstance(node_data_obj, dict):
+                node_data_obj = {}
+            env_cond_cfg = c.env_data.get("__conditionConfig") if isinstance(c.env_data, dict) else None
+            cond_cfg = FlowService._pick_condition_config(env_cond_cfg, node_data_obj.get("conditionConfig"))
+            if cond_cfg and isinstance(nodes_by_id.get(c.node_id, {}).get("data"), dict):
+                nodes_by_id[c.node_id]["data"]["conditionConfig"] = cond_cfg
             loop_cfg = node_data_obj.get("loopConfig") or (c.env_data.get("__loopConfig") if isinstance(c.env_data, dict) else None)
             try_catch_cfg = node_data_obj.get("tryCatchConfig") or (c.env_data.get("__tryCatchConfig") if isinstance(c.env_data, dict) else None)
 

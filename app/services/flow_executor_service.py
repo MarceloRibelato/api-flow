@@ -83,6 +83,112 @@ class FlowExecutorService:
             return False
 
     @staticmethod
+    def set_pause_on_if_flag(schedule_id: Optional[int], enabled: bool) -> None:
+        if not schedule_id:
+            return
+        try:
+            _rc = FlowExecutorService._get_exec_redis_client()
+            key = f"exec_pause_on_if:{schedule_id}"
+            if enabled:
+                _rc.set(key, "1", ex=3600)
+            else:
+                _rc.delete(key)
+        except Exception as err:
+            logger.debug(f"Pause-on-IF flag warning for schedule {schedule_id}: {err}")
+
+    @staticmethod
+    def is_pause_on_if_enabled(schedule_id: Optional[int]) -> bool:
+        if not schedule_id:
+            return False
+        try:
+            _rc = FlowExecutorService._get_exec_redis_client()
+            return bool(_rc.get(f"exec_pause_on_if:{schedule_id}"))
+        except Exception:
+            return False
+
+    @staticmethod
+    def set_if_pause_state(schedule_id: Optional[int], state_dict: dict) -> None:
+        if not schedule_id or not isinstance(state_dict, dict):
+            return
+        try:
+            _rc = FlowExecutorService._get_exec_redis_client()
+            _rc.set(f"exec_if_pause:{schedule_id}", json.dumps(state_dict, ensure_ascii=False, default=str), ex=600)
+        except Exception as err:
+            logger.debug(f"Set IF pause state warning for schedule {schedule_id}: {err}")
+
+    @staticmethod
+    def get_if_pause_state(schedule_id: Optional[int]) -> Optional[dict]:
+        if not schedule_id:
+            return None
+        try:
+            _rc = FlowExecutorService._get_exec_redis_client()
+            raw = _rc.get(f"exec_if_pause:{schedule_id}")
+            if not raw:
+                return None
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def clear_if_pause_state(schedule_id: Optional[int]) -> None:
+        if not schedule_id:
+            return
+        try:
+            _rc = FlowExecutorService._get_exec_redis_client()
+            _rc.delete(f"exec_if_pause:{schedule_id}", f"exec_if_cmd:{schedule_id}")
+        except Exception as err:
+            logger.debug(f"Clear IF pause state warning for schedule {schedule_id}: {err}")
+
+    @staticmethod
+    def push_if_command(schedule_id: Optional[int], cmd_dict: dict) -> None:
+        if not schedule_id or not isinstance(cmd_dict, dict):
+            return
+        try:
+            _rc = FlowExecutorService._get_exec_redis_client()
+            _rc.set(f"exec_if_cmd:{schedule_id}", json.dumps(cmd_dict, ensure_ascii=False, default=str), ex=300)
+        except Exception as err:
+            logger.warning(f"Push IF command warning for schedule {schedule_id}: {err}")
+
+    @staticmethod
+    def pop_if_command(schedule_id: Optional[int]) -> Optional[dict]:
+        if not schedule_id:
+            return None
+        try:
+            _rc = FlowExecutorService._get_exec_redis_client()
+            key = f"exec_if_cmd:{schedule_id}"
+            raw = _rc.get(key)
+            if not raw:
+                return None
+            _rc.delete(key)
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _unwrap_var_entry(entry):
+        if isinstance(entry, dict) and 'value' in entry:
+            return entry.get('value')
+        return entry
+
+    @staticmethod
+    def _resolve_condition_config(cond_meta: dict, cond_card: dict) -> dict:
+        candidates = [
+            cond_card.get('conditionConfig') if isinstance(cond_card, dict) else None,
+            (cond_card.get('envData') or {}).get('__conditionConfig') if isinstance(cond_card, dict) else None,
+            cond_meta.get('conditionConfig') if isinstance(cond_meta, dict) else None,
+        ]
+        dict_candidates = [c for c in candidates if isinstance(c, dict)]
+        if not dict_candidates:
+            return {}
+        chosen = next((c for c in dict_candidates if str(c.get('target') or '').strip()), None) or next((c for c in dict_candidates if c), {})
+        merged = dict(chosen)
+        if any(bool(c.get('pauseForValidation')) for c in dict_candidates):
+            merged['pauseForValidation'] = True
+        return merged
+
+    @staticmethod
     def _mark_node_active(
         schedule_id: Optional[int],
         node_id: Optional[str],
@@ -262,7 +368,7 @@ class FlowExecutorService:
             persist_project_id = product_id
             if env_id and db is not None:
                 try:
-                    from app.models.flow_models import Environment as _EnvModel
+                    from app.models.environment_model import Environment as _EnvModel
                     _env_obj = db.query(_EnvModel).filter(_EnvModel.id == env_id).first()
                     if _env_obj and _env_obj.project_id:
                         persist_project_id = _env_obj.project_id
@@ -723,25 +829,37 @@ class FlowExecutorService:
 
                     def _get_path_var(k_name, default=None):
                         if k_name in current_path_vars:
-                            return current_path_vars[k_name]
-                        up = str(k_name).upper()
+                            return FlowExecutorService._unwrap_var_entry(current_path_vars[k_name])
+                        up = str(k_name).strip().upper()
                         if up in current_path_vars:
-                            return current_path_vars[up]
+                            return FlowExecutorService._unwrap_var_entry(current_path_vars[up])
                         for existing_k, existing_v in current_path_vars.items():
-                            if str(existing_k).upper() == up:
-                                return existing_v
+                            if str(existing_k).strip().upper() == up:
+                                return FlowExecutorService._unwrap_var_entry(existing_v)
                         return default
 
                     async def _eval_runtime_condition(cond_cfg):
                         nonlocal e2e_executor
                         cond_cfg = cond_cfg if isinstance(cond_cfg, dict) else {}
+                        cond_type = str(cond_cfg.get('conditionType') or 'text_present').lower()
                         raw_target = str(cond_cfg.get('target') or '')
                         raw_expected = str(cond_cfg.get('expectedValue') or '')
                         resolved_target = raw_target
+                        resolved_expected = raw_expected
+                        detail = {
+                            'condition_type': cond_type,
+                            'target': raw_target,
+                            'resolved_target': resolved_target,
+                            'expected_value': resolved_expected,
+                            'actual_value': '',
+                            'current_url': '',
+                            'reason': '',
+                        }
                         try:
-                            cond_type = str(cond_cfg.get('conditionType') or 'text_present').lower()
                             resolved_target = FlowExecutorService.replace_vars(raw_target, current_path_vars)
                             resolved_expected = FlowExecutorService.replace_vars(raw_expected, current_path_vars)
+                            detail['resolved_target'] = resolved_target
+                            detail['expected_value'] = resolved_expected
                             resolved_cfg = {**cond_cfg, 'target': resolved_target, 'expectedValue': resolved_expected}
                             is_e2e_flow = effective_flow_type in ['e2e', 'mobile', 'web']
                             if cond_type in ('var_equals', 'var_not_equals', 'var_contains', 'var_is_empty', 'var_is_not_empty'):
@@ -758,15 +876,26 @@ class FlowExecutorService:
                                     actual_val = ""
                                 else:
                                     actual_val = str(resolved_target)
+                                detail['actual_value'] = actual_val
                                 if cond_type == 'var_equals':
-                                    return (actual_val == resolved_expected), resolved_target
+                                    res_bool = (actual_val == resolved_expected) or (actual_val.strip() == resolved_expected.strip())
+                                    detail['reason'] = f"'{actual_val}' {'==' if res_bool else '!='} '{resolved_expected}'"
+                                    return res_bool, resolved_target, detail
                                 if cond_type == 'var_not_equals':
-                                    return (actual_val != resolved_expected), resolved_target
+                                    res_bool = not ((actual_val == resolved_expected) or (actual_val.strip() == resolved_expected.strip()))
+                                    detail['reason'] = f"'{actual_val}' {'!=' if res_bool else '=='} '{resolved_expected}'"
+                                    return res_bool, resolved_target, detail
                                 if cond_type == 'var_contains':
-                                    return (resolved_expected.lower() in actual_val.lower()), resolved_target
+                                    res_bool = resolved_expected.lower() in actual_val.lower()
+                                    detail['reason'] = f"'{actual_val}' {'contém' if res_bool else 'não contém'} '{resolved_expected}'"
+                                    return res_bool, resolved_target, detail
                                 if cond_type == 'var_is_empty':
-                                    return (not actual_val.strip()), resolved_target
-                                return bool(actual_val.strip()), resolved_target
+                                    res_bool = not actual_val.strip()
+                                    detail['reason'] = "Variável vazia" if res_bool else f"Variável não vazia ('{actual_val}')"
+                                    return res_bool, resolved_target, detail
+                                res_bool = bool(actual_val.strip())
+                                detail['reason'] = f"Variável preenchida ('{actual_val}')" if res_bool else "Variável vazia"
+                                return res_bool, resolved_target, detail
 
                             if is_e2e_flow and e2e_executor is None:
                                 if effective_flow_type == 'mobile':
@@ -787,10 +916,16 @@ class FlowExecutorService:
                                     await e2e_executor.start(video_dir=video_dir if capture_video else None)
 
                             cond_res = await e2e_executor.evaluate_condition(resolved_cfg) if (e2e_executor and hasattr(e2e_executor, 'evaluate_condition')) else False
-                            return bool(cond_res), resolved_target
+                            exec_detail = getattr(e2e_executor, '_last_condition_detail', None) if e2e_executor else None
+                            if isinstance(exec_detail, dict):
+                                detail.update({k: v for k, v in exec_detail.items() if v is not None})
+                            if not detail.get('reason'):
+                                detail['reason'] = f"Condição '{cond_type}' retornou {'TRUE' if cond_res else 'FALSE'}"
+                            return bool(cond_res), resolved_target, detail
                         except Exception as eval_exc:
                             logger.warning(f"🔀 [IF/ELSE] Error evaluating runtime condition ({cond_cfg}): {eval_exc}")
-                            return False, resolved_target
+                            detail['reason'] = f"Erro ao avaliar condição: {eval_exc}"
+                            return False, resolved_target, detail
 
                     def _save_control_history(node_id_ref, node_name_lbl, api_name_lbl, status_txt, resp_txt, dur_ms, status_code_val=200, err_msg=None):
                         nonlocal flow_success_count
@@ -922,23 +1057,107 @@ class FlowExecutorService:
                                 prev_active_node_id = str(current_id)
                             cond_card = cards.get(current_id) or {}
                             cond_meta = (node_map.get(current_id) or {}).get('data') or {}
-                            cond_cfg = (
-                                cond_meta.get('conditionConfig')
-                                or cond_card.get('conditionConfig')
-                                or (cond_card.get('envData') or {}).get('__conditionConfig')
-                                or {}
-                            )
+                            cond_cfg = FlowExecutorService._resolve_condition_config(cond_meta, cond_card)
                             cond_start_t = time.time()
-                            cond_result, resolved_target = await _eval_runtime_condition(cond_cfg)
+                            cond_result, resolved_target, cond_detail = await _eval_runtime_condition(cond_cfg)
+
+                            is_interactive_run = bool(schedule_id) and (schedule is None or not getattr(schedule, 'cron_expression', None))
+                            should_pause_at_if = is_interactive_run and (
+                                bool(cond_cfg.get('pauseForValidation'))
+                                or FlowExecutorService.is_pause_on_if_enabled(schedule_id)
+                            )
+
+                            if should_pause_at_if:
+                                def _build_safe_vars_snapshot():
+                                    snap = {}
+                                    for vk, vv in list(current_path_vars.items())[:50]:
+                                        key_str = str(vk or '').strip()
+                                        if not key_str or key_str.startswith('__'):
+                                            continue
+                                        if isinstance(vv, dict) and vv.get('type') == 'secret':
+                                            snap[key_str] = '••••••••'
+                                        else:
+                                            unwrapped = FlowExecutorService._unwrap_var_entry(vv)
+                                            snap[key_str] = str(unwrapped if unwrapped is not None else '')[:200]
+                                    return snap
+
+                                async def _publish_pause_payload(active_cfg, eval_bool, res_target, eval_detail):
+                                    shot_b64 = None
+                                    if e2e_executor and hasattr(e2e_executor, 'capture_screenshot_b64'):
+                                        try:
+                                            shot_b64 = await e2e_executor.capture_screenshot_b64()
+                                        except Exception:
+                                            shot_b64 = None
+                                    pause_payload = {
+                                        'paused': True,
+                                        'node_id': str(current_id),
+                                        'node_name': cond_card.get('name') or 'Condicional (IF / ELSE)',
+                                        'condition_type': str(active_cfg.get('conditionType') or eval_detail.get('condition_type') or 'text_present'),
+                                        'target': str(active_cfg.get('target') or ''),
+                                        'resolved_target': str(res_target or ''),
+                                        'expected_value': str(active_cfg.get('expectedValue') or ''),
+                                        'timeout_ms': active_cfg.get('timeoutMs', 3000),
+                                        'actual_value': str(eval_detail.get('actual_value') or ''),
+                                        'current_url': str(eval_detail.get('current_url') or ''),
+                                        'reason': str(eval_detail.get('reason') or ''),
+                                        'evaluated_result': bool(eval_bool),
+                                        'branch': 'TRUE' if eval_bool else 'FALSE',
+                                        'screenshot_b64': shot_b64,
+                                        'variables': _build_safe_vars_snapshot(),
+                                        'updated_at': time.time(),
+                                    }
+                                    FlowExecutorService.set_if_pause_state(schedule_id, pause_payload)
+
+                                try:
+                                    await _publish_pause_payload(cond_cfg, cond_result, resolved_target, cond_detail)
+                                    logger.info(f"⏸️ [IF/ELSE] Execution {schedule_id} paused at IF '{cond_card.get('name', current_id)}' for validation.")
+                                    pause_deadline = time.time() + 600.0
+                                    while time.time() < pause_deadline:
+                                        if FlowExecutorService._is_execution_cancelled(schedule_id):
+                                            path_success = False
+                                            break
+                                        cmd = FlowExecutorService.pop_if_command(schedule_id)
+                                        if cmd:
+                                            cmd_action = str(cmd.get('action') or '').lower()
+                                            if cmd_action == 'recheck':
+                                                test_cfg = dict(cond_cfg)
+                                                if cmd.get('condition_type') is not None:
+                                                    test_cfg['conditionType'] = cmd['condition_type']
+                                                if cmd.get('target') is not None:
+                                                    test_cfg['target'] = cmd['target']
+                                                if cmd.get('expected_value') is not None:
+                                                    test_cfg['expectedValue'] = cmd['expected_value']
+                                                if cmd.get('timeout_ms') is not None:
+                                                    test_cfg['timeoutMs'] = cmd['timeout_ms']
+                                                cond_cfg = test_cfg
+                                                cond_result, resolved_target, cond_detail = await _eval_runtime_condition(cond_cfg)
+                                                await _publish_pause_payload(cond_cfg, cond_result, resolved_target, cond_detail)
+                                            elif cmd_action == 'continue':
+                                                break
+                                            elif cmd_action == 'force_true':
+                                                cond_result = True
+                                                cond_detail = {**cond_detail, 'reason': f"Forçado manualmente para TRUE ({cond_detail.get('reason') or ''})"}
+                                                break
+                                            elif cmd_action == 'force_false':
+                                                cond_result = False
+                                                cond_detail = {**cond_detail, 'reason': f"Forçado manualmente para FALSE ({cond_detail.get('reason') or ''})"}
+                                                break
+                                        await asyncio.sleep(0.25)
+                                finally:
+                                    FlowExecutorService.clear_if_pause_state(schedule_id)
+
                             cond_dur = int((time.time() - cond_start_t) * 1000)
                             branch_key = 'true' if cond_result else 'false'
-                            logger.info(f"🔀 [IF/ELSE] '{cond_card.get('name', 'Condicional')}' ({resolved_target}) -> {branch_key.upper()}")
+                            diag_reason = cond_detail.get('reason') or ''
+                            diag_actual = cond_detail.get('actual_value') or ''
+                            diag_suffix = f" ({diag_reason})" if diag_reason else (f" (atual: '{diag_actual}')" if diag_actual else "")
+                            logger.info(f"🔀 [IF/ELSE] '{cond_card.get('name', 'Condicional')}' ({resolved_target}){diag_suffix} -> {branch_key.upper()}")
                             _save_control_history(
                                 current_id,
                                 cond_card.get('name') or 'Condicional (IF / ELSE)',
                                 f"IF: {resolved_target or cond_card.get('name', 'Condição')} -> {branch_key.upper()}",
                                 f"Branch {branch_key.upper()}",
-                                f"IF '{resolved_target}' -> {branch_key.upper()}",
+                                f"IF [{cond_detail.get('condition_type', '')}] '{resolved_target}'{diag_suffix} -> {branch_key.upper()}",
                                 cond_dur,
                             )
                             in_scoped_control_block = any(
@@ -1047,7 +1266,7 @@ class FlowExecutorService:
                                 except Exception:
                                     max_iter = 5
                                 if state['iter'] < max_iter:
-                                    should_continue, _ = await _eval_runtime_condition(loop_cfg)
+                                    should_continue, _, _ = await _eval_runtime_condition(loop_cfg)
 
                             loop_dur = int((time.time() - loop_start_t) * 1000)
                             if should_continue:
@@ -1167,23 +1386,12 @@ class FlowExecutorService:
 
                             for e in e2e_steps:
                                 if e.get('type') in ('api_request', 'api_call'):
+                                    from app.services.extraction_engine import collect_extract_rules, parse_json_list_field
                                     props = e.get('properties', {}) or {}
-                                    headers_val = props.get('headers', [])
-                                    if isinstance(headers_val, str):
-                                        try: headers_val = json.loads(headers_val)
-                                        except: headers_val = []
-                                    params_val = props.get('params', [])
-                                    if isinstance(params_val, str):
-                                        try: params_val = json.loads(params_val)
-                                        except: params_val = []
-                                    assertions_val = props.get('assertions', [])
-                                    if isinstance(assertions_val, str):
-                                        try: assertions_val = json.loads(assertions_val)
-                                        except: assertions_val = []
-                                    extracts_val = props.get('extracts', [])
-                                    if isinstance(extracts_val, str):
-                                        try: extracts_val = json.loads(extracts_val)
-                                        except: extracts_val = []
+                                    headers_val = parse_json_list_field(props.get('headers') if props.get('headers') is not None else e.get('headers'))
+                                    params_val = parse_json_list_field(props.get('params') if props.get('params') is not None else e.get('params'))
+                                    assertions_val = parse_json_list_field(props.get('assertions') if props.get('assertions') is not None else e.get('assertions'))
+                                    extracts_val = collect_extract_rules(props, e)
                                     api_data = {
                                         'id': e.get('id'),
                                         'name': e.get('name', 'API Request (E2E)'),
@@ -1649,7 +1857,8 @@ class FlowExecutorService:
                                                         await asyncio.sleep(1)
                                                         
                                             # --- Extraction (delegated to extraction_engine) ---
-                                            extracts = list(step_data.get('extracts') or []) + list(step_data.get('extractions') or [])
+                                            from app.services.extraction_engine import collect_extract_rules
+                                            extracts = collect_extract_rules(step_data)
                                             step_api_id = str(step_data.get('id') or '')
                                             if step_api_id:
                                                 for v_key, v_entry in list(current_path_vars.items()):
@@ -1945,6 +2154,8 @@ class FlowExecutorService:
                     await run_paths()
                 finally:
                     FlowExecutorService._clear_active_nodes(schedule_id)
+                    FlowExecutorService.clear_if_pause_state(schedule_id)
+                    FlowExecutorService.set_pause_on_if_flag(schedule_id, False)
                     if e2e_executor:
                         try:
                             logger.info(f"🛑 Stopping {effective_flow_type} executor session after all paths completed.")

@@ -325,3 +325,260 @@ def test_playwright_and_appium_evaluate_condition_handle_non_int_timeout():
         "timeoutMs": "invalid_ms",
     })
     assert res_app is True
+
+
+def test_condition_unwraps_dict_variables_from_get_merged_variables(db_session):
+    """Variables shaped like {'name': ..., 'value': ..., 'type': ...} must unwrap cleanly to TRUE."""
+    company, user, product, feature = _create_project_feature(db_session)
+    executed_urls = []
+
+    def fake_request(method, url, **kwargs):
+        executed_urls.append(url)
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.reason = "OK"
+        resp.headers = {}
+        resp.text = '{"ok": true}'
+        resp.json.return_value = {"ok": True}
+        return resp
+
+    dict_vars = {
+        "ROLE": {"name": "ROLE", "value": "admin", "type": "static"},
+        "USER_MSG": {"name": "USER_MSG", "value": "Welcome admin user", "type": "static"},
+    }
+    flow_meta = {"id": 20, "name": "Dict Var Flow", "project_id": feature.id, "flow_type": "api"}
+    nodes = [
+        {"id": "start", "type": "startNode", "position": {"x": 0, "y": 0}, "data": {"name": "Start", "nodeType": "start"}},
+        {"id": "cond_eq", "type": "custom", "position": {"x": 200, "y": 0}, "data": {"name": "IF ROLE admin", "nodeType": "condition"}},
+        {"id": "cond_contains", "type": "custom", "position": {"x": 400, "y": 0}, "data": {"name": "IF MSG contains", "nodeType": "condition"}},
+        {"id": "cond_not_empty", "type": "custom", "position": {"x": 600, "y": 0}, "data": {"name": "IF ROLE non-empty", "nodeType": "condition"}},
+        {"id": "true_leaf", "type": "custom", "position": {"x": 800, "y": 0}, "data": {"name": "True Leaf", "nodeType": "api"}},
+        {"id": "false_leaf", "type": "custom", "position": {"x": 400, "y": 150}, "data": {"name": "False Leaf", "nodeType": "api"}},
+    ]
+    edges = [
+        {"id": "e1", "source": "start", "target": "cond_eq"},
+        {"id": "e2", "source": "cond_eq", "target": "cond_contains", "sourceHandle": "true", "label": "TRUE"},
+        {"id": "e3", "source": "cond_eq", "target": "false_leaf", "sourceHandle": "false", "label": "FALSE"},
+        {"id": "e4", "source": "cond_contains", "target": "cond_not_empty", "sourceHandle": "true", "label": "TRUE"},
+        {"id": "e5", "source": "cond_not_empty", "target": "true_leaf", "sourceHandle": "true", "label": "TRUE"},
+    ]
+    card_data = {
+        "cond_eq": {
+            "name": "IF ROLE admin",
+            "nodeType": "condition",
+            "conditionConfig": {"conditionType": "var_equals", "target": "{{ROLE}}", "expectedValue": "admin"},
+        },
+        "cond_contains": {
+            "name": "IF MSG contains",
+            "nodeType": "condition",
+            "conditionConfig": {"conditionType": "var_contains", "target": "USER_MSG", "expectedValue": "admin"},
+        },
+        "cond_not_empty": {
+            "name": "IF ROLE non-empty",
+            "nodeType": "condition",
+            "conditionConfig": {"conditionType": "var_is_not_empty", "target": "ROLE"},
+        },
+        "true_leaf": _make_api_card("True Leaf", "true-leaf"),
+        "false_leaf": _make_api_card("False Leaf", "false-leaf"),
+    }
+
+    with patch("app.services.flow_service.FlowService.load") as mock_load, \
+         patch("requests.Session.request", side_effect=fake_request):
+        mock_load.return_value = {"id": 20, "project_id": feature.id, "flow_type": "api", "nodes": nodes, "edges": edges, "cardData": card_data}
+        s, f = FlowExecutorService.execute_flow_logic(
+            db_session, flow_meta, product.id, None, company.id, dict_vars, feature_name=feature.name, user_id=user.id
+        )
+
+    assert "https://example.test/true-leaf" in executed_urls
+    assert "https://example.test/false-leaf" not in executed_urls
+    assert s == 4
+    assert f == 0
+
+
+def test_stale_empty_node_condition_does_not_shadow_saved_card_condition(db_session):
+    """Empty node.data.conditionConfig must never overwrite saved non-empty cardData conditionConfig."""
+    company, user, product, feature = _create_project_feature(db_session)
+    save_payload = FlowSaveSchema(
+        projectId=feature.id,
+        flowId=None,
+        flow_type="api",
+        nodes=[
+            {
+                "id": "cond_saved",
+                "type": "custom",
+                "position": {"x": 150, "y": 0},
+                "data": {
+                    "name": "Saved Cond",
+                    "nodeType": "condition",
+                    "conditionConfig": {"conditionType": "var_equals", "target": "", "expectedValue": ""},
+                },
+            }
+        ],
+        edges=[],
+        cardData={
+            "cond_saved": {
+                "name": "Saved Cond",
+                "nodeType": "condition",
+                "conditionConfig": {"conditionType": "var_equals", "target": "{{STATUS}}", "expectedValue": "OK"},
+            }
+        },
+    )
+    saved = FlowService.save(db_session, save_payload, company.id, user.id)
+    loaded = FlowService.load(db_session, feature.id, company.id)
+    loaded_node = next(n for n in loaded["nodes"] if n["id"] == "cond_saved")
+    assert loaded_node["data"]["conditionConfig"]["target"] == "{{STATUS}}"
+    assert loaded["cardData"]["cond_saved"]["conditionConfig"]["expectedValue"] == "OK"
+
+    # Also verify FlowExecutorService._resolve_condition_config ignores empty node config in favor of cardData
+    resolved = FlowExecutorService._resolve_condition_config(
+        {"conditionConfig": {"conditionType": "var_equals", "target": "", "expectedValue": ""}},
+        {"conditionConfig": {"conditionType": "var_equals", "target": "{{STATUS}}", "expectedValue": "OK"}},
+    )
+    assert resolved["target"] == "{{STATUS}}"
+    assert resolved["expectedValue"] == "OK"
+
+
+def test_playwright_evaluate_condition_checks_nth_visibility_and_frames():
+    """If .nth(0) is hidden and .nth(1) is visible (or text is in an iframe), evaluate_condition returns True."""
+    import asyncio
+    from app.services.playwright_executor_service import PlaywrightExecutorService
+
+    pw = PlaywrightExecutorService()
+    pw._page = MagicMock()
+    pw._page.url = "https://example.test/home"
+    pw._page.frames = []
+
+    hidden_item = MagicMock()
+    hidden_item.is_visible = AsyncMock(return_value=False)
+    visible_item = MagicMock()
+    visible_item.is_visible = AsyncMock(return_value=True)
+
+    main_loc = MagicMock()
+    main_loc.count = AsyncMock(return_value=2)
+    main_loc.nth = MagicMock(side_effect=lambda i: hidden_item if i == 0 else visible_item)
+    pw._page.get_by_text = MagicMock(return_value=main_loc)
+
+    res = asyncio.run(pw.evaluate_condition({
+        "conditionType": "text_present",
+        "target": "Sucesso",
+        "timeoutMs": 500,
+    }))
+    assert res is True
+    assert pw._last_condition_detail.get("actual_value") == "Sucesso"
+
+    # Also test text inside an iframe when main page has 0 matches
+    empty_loc = MagicMock()
+    empty_loc.count = AsyncMock(return_value=0)
+    pw._page.get_by_text = MagicMock(return_value=empty_loc)
+
+    iframe_item = MagicMock()
+    iframe_item.is_visible = AsyncMock(return_value=True)
+    iframe_loc = MagicMock()
+    iframe_loc.count = AsyncMock(return_value=1)
+    iframe_loc.nth = MagicMock(return_value=iframe_item)
+    iframe_mock = MagicMock()
+    iframe_mock.get_by_text = MagicMock(return_value=iframe_loc)
+    pw._page.frames = [iframe_mock]
+
+    res_frame = asyncio.run(pw.evaluate_condition({
+        "conditionType": "text_present",
+        "target": "Dentro do Iframe",
+        "timeoutMs": 500,
+    }))
+    assert res_frame is True
+
+
+def test_appium_evaluate_condition_unescapes_html_entities_and_whitespace():
+    from app.services.appium_executor_service import AppiumExecutorService
+
+    app_exec = AppiumExecutorService()
+    app_exec._driver = MagicMock()
+    app_exec._driver.current_package = "com.demo.app"
+    app_exec._driver.current_activity = ".MainActivity"
+    app_exec._driver.page_source = "<TextView text='Ação &amp; Teste   Concluído' />"
+
+    res = app_exec.evaluate_condition_sync({
+        "conditionType": "text_present",
+        "target": "Ação & Teste Concluído",
+        "timeoutMs": 500,
+    })
+    assert res is True
+    assert "Ação & Teste Concluído" in (app_exec._last_condition_detail.get("actual_value") or "")
+
+
+def test_if_pause_recheck_and_continue_switches_false_to_true_branch(db_session):
+    """Pause-on-IF loop must publish pause state, process 'recheck' override, re-evaluate to TRUE, and execute TRUE branch."""
+    company, user, product, feature = _create_project_feature(db_session)
+    executed_urls = []
+    published_states = []
+    commands_queue = [
+        {"action": "recheck", "condition_type": "var_equals", "target": "{{ROLE}}", "expected_value": "admin"},
+        {"action": "continue"},
+    ]
+
+    def fake_request(method, url, **kwargs):
+        executed_urls.append(url)
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.reason = "OK"
+        resp.headers = {}
+        resp.text = '{"ok": true}'
+        resp.json.return_value = {"ok": True}
+        return resp
+
+    flow_meta = {"id": 21, "name": "Pause IF Flow", "project_id": feature.id, "flow_type": "api"}
+    nodes = [
+        {"id": "start", "type": "startNode", "position": {"x": 0, "y": 0}, "data": {"name": "Start", "nodeType": "start"}},
+        {"id": "cond_pause", "type": "custom", "position": {"x": 200, "y": 0}, "data": {"name": "IF Pause", "nodeType": "condition"}},
+        {"id": "true_branch", "type": "custom", "position": {"x": 450, "y": -60}, "data": {"name": "True Target", "nodeType": "api"}},
+        {"id": "false_branch", "type": "custom", "position": {"x": 450, "y": 80}, "data": {"name": "False Target", "nodeType": "api"}},
+    ]
+    edges = [
+        {"id": "e1", "source": "start", "target": "cond_pause"},
+        {"id": "e2", "source": "cond_pause", "target": "true_branch", "sourceHandle": "true", "label": "TRUE"},
+        {"id": "e3", "source": "cond_pause", "target": "false_branch", "sourceHandle": "false", "label": "FALSE"},
+    ]
+    card_data = {
+        "cond_pause": {
+            "name": "IF Pause",
+            "nodeType": "condition",
+            "conditionConfig": {
+                "conditionType": "var_equals",
+                "target": "{{ROLE}}",
+                "expectedValue": "wrong_role",
+                "pauseForValidation": True,
+            },
+        },
+        "true_branch": _make_api_card("True Target", "true-target"),
+        "false_branch": _make_api_card("False Target", "false-target"),
+    }
+
+    with patch("app.services.flow_service.FlowService.load") as mock_load, \
+         patch("requests.Session.request", side_effect=fake_request), \
+         patch("app.services.flow_executor_service.FlowExecutorService._is_execution_cancelled", return_value=False), \
+         patch("app.services.flow_executor_service.FlowExecutorService.is_pause_on_if_enabled", return_value=False), \
+         patch("app.services.flow_executor_service.FlowExecutorService.set_if_pause_state", side_effect=lambda sid, st: published_states.append(dict(st))), \
+         patch("app.services.flow_executor_service.FlowExecutorService.pop_if_command", side_effect=lambda sid: commands_queue.pop(0) if commands_queue else None), \
+         patch("app.services.flow_executor_service.FlowExecutorService.clear_if_pause_state"):
+        mock_load.return_value = {"id": 21, "project_id": feature.id, "flow_type": "api", "nodes": nodes, "edges": edges, "cardData": card_data}
+        s, f = FlowExecutorService.execute_flow_logic(
+            db_session,
+            flow_meta,
+            product.id,
+            None,
+            company.id,
+            {"ROLE": {"name": "ROLE", "value": "admin", "type": "static"}},
+            feature_name=feature.name,
+            schedule_id=987,
+            user_id=user.id,
+        )
+
+    assert len(published_states) == 2
+    assert published_states[0]["evaluated_result"] is False
+    assert published_states[0]["branch"] == "FALSE"
+    assert published_states[1]["evaluated_result"] is True
+    assert published_states[1]["branch"] == "TRUE"
+    assert "https://example.test/true-target" in executed_urls
+    assert "https://example.test/false-branch" not in executed_urls
+    assert s == 2
+    assert f == 0

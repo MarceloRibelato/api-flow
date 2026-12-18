@@ -34,6 +34,7 @@ class ExecutionRequest(BaseModel):
     mobile_device_ids: Optional[List[int]] = None
     dast_enabled: Optional[bool] = False
     dast_mode: Optional[str] = 'passive' # 'passive' | 'active'
+    pause_on_if: Optional[bool] = False
 
 from app.auth import get_current_user
 from app.models.user_models import UserDB
@@ -124,6 +125,10 @@ def trigger_execution(
             mode='active' if req.dast_mode == 'active' else 'passive',
         )
 
+    if req.pause_on_if:
+        from app.services.flow_executor_service import FlowExecutorService
+        FlowExecutorService.set_pause_on_if_flag(new_schedule.id, True)
+
     from app.tasks.execution_tasks import celery_execute_job
     from app.services.audit_service import AuditService
 
@@ -184,6 +189,7 @@ def stop_execution(
     try:
         from app.services.flow_executor_service import FlowExecutorService
         FlowExecutorService._clear_active_nodes(schedule_id)
+        FlowExecutorService.clear_if_pause_state(schedule_id)
     except Exception:
         pass
 
@@ -447,6 +453,10 @@ def retry_execution(
         if failed_rows:
             req.failed_item_ids = [r[0] for r in failed_rows]
 
+    if req.pause_on_if:
+        from app.services.flow_executor_service import FlowExecutorService
+        FlowExecutorService.set_pause_on_if_flag(new_schedule.id, True)
+
     from app.tasks.execution_tasks import celery_execute_job
     celery_execute_job.delay(target_schedule.id, failed_item_ids=req.failed_item_ids)
 
@@ -657,6 +667,50 @@ def get_execution_junit_xml(
         media_type="application/xml",
         headers={"Content-Disposition": f"attachment; filename=junit_report_{schedule_id}.xml"},
     )
+
+
+class IfPauseActionRequest(BaseModel):
+    action: str  # 'recheck' | 'continue' | 'force_true' | 'force_false'
+    condition_type: Optional[str] = None
+    target: Optional[str] = None
+    expected_value: Optional[str] = None
+    timeout_ms: Optional[int] = None
+
+
+@router.post("/{schedule_id}/if-action")
+def send_if_pause_action(
+    schedule_id: int,
+    req: IfPauseActionRequest,
+    db: Session = Depends(get_db),
+    current_user: UserDB = Depends(get_current_user),
+):
+    """Envia comando interativo (recheck, continue, force_true, force_false) para um nó IF pausado."""
+    schedule = db.query(ScheduleModel).filter(
+        ScheduleModel.id == schedule_id,
+        ScheduleModel.company_id == current_user.company_id,
+    ).first()
+    if not schedule:
+        raise HTTPException(status_code=404, detail="Execution not found")
+
+    action = str(req.action or "").strip().lower()
+    if action not in ("recheck", "continue", "force_true", "force_false"):
+        raise HTTPException(status_code=400, detail="Invalid IF pause action")
+
+    from app.services.flow_executor_service import FlowExecutorService
+
+    cmd_payload = {"action": action}
+    if req.condition_type is not None:
+        cmd_payload["condition_type"] = req.condition_type
+    if req.target is not None:
+        cmd_payload["target"] = req.target
+    if req.expected_value is not None:
+        cmd_payload["expected_value"] = req.expected_value
+    if req.timeout_ms is not None:
+        cmd_payload["timeout_ms"] = req.timeout_ms
+
+    FlowExecutorService.push_if_command(schedule_id, cmd_payload)
+    return {"status": "ok", "action": action}
+
 
 
 

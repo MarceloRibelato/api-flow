@@ -10,22 +10,17 @@ from typing import Any, Optional
 logger = logging.getLogger(__name__)
 
 
-def resolve_json_path(data: Any, path: str) -> Optional[Any]:
-    """Traverses a JSON object or array supporting dot notation, brackets ([0]), and root ($)."""
-    if not path:
-        return data
-    path_str = str(path).strip()
-    if path_str == '$':
-        return data
-    if path_str.startswith('$.'):
-        path_str = path_str[2:]
-    elif path_str.startswith('$'):
-        path_str = path_str[1:]
-        
-    path_str = re.sub(r'\[(\d+)\]', r'.\1', path_str)
-    path_str = re.sub(r'\[[\'"]([^\'"]+)[\'"]\]', r'.\1', path_str)
-    parts = [p for p in path_str.split('.') if p != '']
+def normalize_variable_name(raw_name: Any) -> str:
+    """Strips surrounding {{ }} template braces, trims whitespace, and uppercases."""
+    if raw_name is None:
+        return ""
+    s = str(raw_name).strip()
+    while s.startswith("{{") and s.endswith("}}") and len(s) >= 4:
+        s = s[2:-2].strip()
+    return s.upper()
 
+
+def _traverse_path_parts(data: Any, parts: list) -> Optional[Any]:
     curr = data
     for p in parts:
         if isinstance(curr, dict) and p in curr:
@@ -38,6 +33,38 @@ def resolve_json_path(data: Any, path: str) -> Optional[Any]:
         else:
             return None
     return curr
+
+
+def resolve_json_path(data: Any, path: str) -> Optional[Any]:
+    """Traverses a JSON object or array supporting dot notation, brackets ([0]), and root ($)."""
+    if not path:
+        return data
+    path_str = str(path).strip()
+    if path_str == '$':
+        return data
+    if path_str.startswith('$.'):
+        path_str = path_str[2:]
+    elif path_str.startswith('$'):
+        path_str = path_str[1:]
+
+    path_str = re.sub(r'\[(\d+)\]', r'.\1', path_str)
+    path_str = re.sub(r'\[[\'"]([^\'"]+)[\'"]\]', r'.\1', path_str)
+    parts = [p for p in path_str.split('.') if p != '']
+
+    exact = _traverse_path_parts(data, parts)
+    if exact is not None:
+        return exact
+
+    # Defensive fallback: strip leading 'body.' or 'response.' when data doesn't have that key
+    if (
+        len(parts) > 1
+        and isinstance(data, dict)
+        and parts[0].lower() in ('body', 'response')
+        and parts[0] not in data
+    ):
+        return _traverse_path_parts(data, parts[1:])
+
+    return None
 
 
 def _serialize_extracted_value(val: Any) -> str:
@@ -66,15 +93,18 @@ def extract_value(
     r_prop = str(raw_prop or '').strip()
 
     raw_var = rule.get('variable') or rule.get('variable_name') or rule.get('target_variable') or rule.get('var_name') or ''
-    r_var = str(raw_var).strip().upper()
+    r_var = normalize_variable_name(raw_var)
 
     val = None
     headers_map = resp_headers or {}
     if r_source in ('header', 'headers'):
         h_key = r_prop.lower()
         val = next((v for k, v in headers_map.items() if str(k).lower() == h_key), None)
-    elif r_source == 'body' and resp_json is not None:
-        val = resolve_json_path(resp_json, r_prop)
+    elif r_source == 'body':
+        if resp_json is not None:
+            val = resolve_json_path(resp_json, r_prop)
+        elif resp_text is not None and r_prop in ('', '$'):
+            val = resp_text
     elif r_source == 'status' and resp_status is not None:
         val = resp_status
     elif r_source == 'text' and resp_text is not None:
@@ -89,6 +119,27 @@ def extract_value(
     return r_var, None
 
 
+def parse_json_list_field(val: Any) -> list:
+    if isinstance(val, str):
+        try:
+            parsed = json.loads(val)
+            return parsed if isinstance(parsed, list) else []
+        except Exception:
+            return []
+    return list(val) if isinstance(val, list) else []
+
+
+def collect_extract_rules(props: Optional[dict] = None, step_data: Optional[dict] = None) -> list:
+    """Combines `extracts` and `extractions` rules from step properties and top-level step dict."""
+    rules = []
+    for source_obj in (props, step_data):
+        if not isinstance(source_obj, dict):
+            continue
+        for key in ("extracts", "extractions"):
+            rules.extend(parse_json_list_field(source_obj.get(key)))
+    return rules
+
+
 def persist_extracted_vars(
     extracted: dict,
     db=None,
@@ -96,14 +147,14 @@ def persist_extracted_vars(
     env_id: Optional[int] = None,
 ) -> None:
     """Persists {VAR_NAME: val} into the environment/global variables table safely."""
-    if not extracted or db is None or product_id is None:
+    if not extracted or db is None or not product_id:
         return
     try:
         from app.services.variable_service import VariableService
         from app.schemas.variable_schemas import VariableCreate
 
         for raw_name, raw_val in extracted.items():
-            var_name = str(raw_name or "").strip().upper()
+            var_name = normalize_variable_name(raw_name)
             if not var_name or raw_val is None:
                 continue
             try:

@@ -425,12 +425,17 @@ class _WebInspectorServiceImpl:
         merged_vars = {}
         try:
             from app.services.flow_executor_service import FlowExecutorService
-            from app.models.flow_models import Environment
+            from app.services.environment_service import EnvironmentService
+            from app.models.environment_model import Environment
 
             if environment_id is not None and db is not None:
                 env_obj = db.query(Environment).filter(Environment.id == environment_id).first()
                 if env_obj and env_obj.project_id:
                     persist_project_id = env_obj.project_id
+            elif environment_id is None and persist_project_id and db is not None:
+                envs = EnvironmentService.get_by_project(db, persist_project_id)
+                if envs:
+                    environment_id = envs[0].id
             if db is not None and product_id is not None:
                 merged_vars = FlowExecutorService.get_merged_variables(db, product_id, environment_id)
         except Exception as var_err:
@@ -832,7 +837,7 @@ class _WebInspectorServiceImpl:
             skip_keys.add('value')
 
         from app.services.variable_resolver import replace_vars_in_data, replace_vars, _generate_faker_value
-        from app.services.extraction_engine import persist_extracted_vars, process_extractions
+        from app.services.extraction_engine import collect_extract_rules, persist_extracted_vars, process_extractions
         props = replace_vars_in_data(raw_props, session_vars, skip_keys=skip_keys) if session_vars else raw_props
         selector = props.get("selector")
 
@@ -1204,7 +1209,7 @@ class _WebInspectorServiceImpl:
                 if failed:
                     raise RuntimeError(f"API {method} {url} falhou (status {resp.status_code})")
 
-                raw_extracts = _parse_json_list(props.get("extracts") if props.get("extracts") is not None else action.get("extracts"))
+                raw_extracts = collect_extract_rules(props, action)
                 if raw_extracts:
                     extracted_from_api = process_extractions(
                         raw_extracts,

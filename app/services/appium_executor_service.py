@@ -1,5 +1,6 @@
 import logging
 import json
+import html
 import time
 import os
 import re
@@ -35,6 +36,9 @@ def _validate_android_package(pkg: str) -> str:
     return cleaned
 
 
+_UNSET = object()
+
+
 class AppiumExecutorService:
     """
     Executes mobile steps via Appium (Local/BrowserStack/SauceLabs)
@@ -58,7 +62,7 @@ class AppiumExecutorService:
         self._product_id = None
         self._env_id = None
 
-    def set_variable_context(self, variables: dict = None, db=None, product_id: int = None, env_id: int = None):
+    def set_variable_context(self, variables: dict = None, db=None, product_id: int = None, env_id=_UNSET):
         if variables is not None:
             self._variables = {
                 (str(k).strip().upper() if isinstance(k, str) else k): v
@@ -68,7 +72,8 @@ class AppiumExecutorService:
             self._db = db
         if product_id is not None:
             self._product_id = product_id
-        self._env_id = env_id
+        if env_id is not _UNSET:
+            self._env_id = env_id
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -761,7 +766,7 @@ class AppiumExecutorService:
         from app.services.flow_executor_service import FlowExecutorService
         from app.services.variable_resolver import replace_vars, replace_vars_in_data
         from app.services.assertion_engine import evaluate_all_assertions
-        from app.services.extraction_engine import process_extractions
+        from app.services.extraction_engine import collect_extract_rules, process_extractions
         from app.services.url_utils import is_internal_protected_url
 
         variables = getattr(self, '_variables', None) or {}
@@ -839,7 +844,7 @@ class AppiumExecutorService:
         )
         failed = (bool(resolved_assertions) and not assertions_passed) or (resp.status_code >= 400 and not (has_status_assertion and assertions_passed))
 
-        raw_extracts = _parse_json_list(props.get('extracts') if props.get('extracts') is not None else step_data.get('extracts'))
+        raw_extracts = collect_extract_rules(props, step_data)
         extracted = {}
         if raw_extracts and not failed:
             extracted = process_extractions(
@@ -2495,7 +2500,9 @@ class AppiumExecutorService:
 
     def evaluate_condition_sync(self, cond_cfg: dict) -> bool:
         """Avaliação síncrona de condição no Appium sem lançar exceção quando falso."""
+        self._last_condition_detail = {}
         if not self._driver or not isinstance(cond_cfg, dict):
+            self._last_condition_detail = {"reason": "Driver mobile não iniciado"}
             return False
         cond_type = str(cond_cfg.get("conditionType") or "text_present").lower()
         target = str(cond_cfg.get("target") or "").strip()
@@ -2505,17 +2512,28 @@ class AppiumExecutorService:
         except (ValueError, TypeError):
             timeout_ms = 3000
         if not target:
+            self._last_condition_detail = {"reason": "Alvo vazio"}
             return False
 
+        def _norm_ws(s: str) -> str:
+            return re.sub(r"\s+", " ", html.unescape(str(s or ""))).strip().lower()
+
+        norm_target = _norm_ws(target)
         deadline = time.time() + max(0.3, timeout_ms / 1000.0)
+        last_actual = ""
         while True:
+            current_screen = f"{getattr(self._driver, 'current_package', '') or ''}/{getattr(self._driver, 'current_activity', '') or ''}"
             try:
                 if cond_type in ("text_present", "text_not_present"):
-                    src = (self._driver.page_source or "").lower()
-                    found = target.lower() in src
+                    src = _norm_ws(self._driver.page_source or "")
+                    found = norm_target in src
+                    if found:
+                        last_actual = target
                     if cond_type == "text_present" and found:
+                        self._last_condition_detail = {"current_url": current_screen, "actual_value": target, "reason": f"Texto '{target}' encontrado na tela"}
                         return True
                     if cond_type == "text_not_present" and not found:
+                        self._last_condition_detail = {"current_url": current_screen, "actual_value": "", "reason": f"Texto '{target}' ausente na tela"}
                         return True
                 elif cond_type in ("selector_exists", "selector_not_exists"):
                     el = None
@@ -2524,17 +2542,22 @@ class AppiumExecutorService:
                     except Exception:
                         el = None
                     if cond_type == "selector_exists" and el is not None:
+                        self._last_condition_detail = {"current_url": current_screen, "actual_value": "visible", "reason": f"Elemento '{target}' encontrado"}
                         return True
                     if cond_type == "selector_not_exists" and el is None:
+                        self._last_condition_detail = {"current_url": current_screen, "actual_value": "not_visible", "reason": f"Elemento '{target}' ausente"}
                         return True
                 elif cond_type in ("element_enabled", "element_disabled"):
                     try:
                         el = self._find_element(target, timeout_ms=800)
                         if el is not None:
                             is_enabled = el.is_enabled()
+                            last_actual = "enabled" if is_enabled else "disabled"
                             if cond_type == "element_enabled" and is_enabled:
+                                self._last_condition_detail = {"current_url": current_screen, "actual_value": last_actual, "reason": "Elemento habilitado"}
                                 return True
                             if cond_type == "element_disabled" and not is_enabled:
+                                self._last_condition_detail = {"current_url": current_screen, "actual_value": last_actual, "reason": "Elemento desabilitado"}
                                 return True
                     except Exception:
                         pass
@@ -2545,9 +2568,12 @@ class AppiumExecutorService:
                             checked_attr = str(el.get_attribute("checked") or "").lower()
                             selected_attr = str(el.get_attribute("selected") or "").lower()
                             is_checked = checked_attr == "true" or selected_attr == "true"
+                            last_actual = "checked" if is_checked else "unchecked"
                             if cond_type == "element_checked" and is_checked:
+                                self._last_condition_detail = {"current_url": current_screen, "actual_value": last_actual, "reason": "Elemento marcado"}
                                 return True
                             if cond_type == "element_not_checked" and not is_checked:
+                                self._last_condition_detail = {"current_url": current_screen, "actual_value": last_actual, "reason": "Elemento desmarcado"}
                                 return True
                     except Exception:
                         pass
@@ -2555,19 +2581,35 @@ class AppiumExecutorService:
                     try:
                         el = self._find_element(target, timeout_ms=800)
                         if el is not None:
-                            actual_text = str(el.text or el.get_attribute("text") or el.get_attribute("content-desc") or "").strip()
-                            if cond_type == "element_text_equals" and actual_text == expected_value:
+                            actual_text = ""
+                            for candidate in (
+                                el.text,
+                                el.get_attribute("text"),
+                                el.get_attribute("content-desc"),
+                                el.get_attribute("label"),
+                                el.get_attribute("name"),
+                                el.get_attribute("value"),
+                            ):
+                                if candidate is not None and str(candidate).strip():
+                                    actual_text = str(candidate).strip()
+                                    break
+                            last_actual = actual_text
+                            if cond_type == "element_text_equals" and _norm_ws(actual_text) == _norm_ws(expected_value):
+                                self._last_condition_detail = {"current_url": current_screen, "actual_value": actual_text, "reason": f"Texto '{actual_text}' igual a '{expected_value}'"}
                                 return True
-                            if cond_type == "element_text_contains" and expected_value.lower() in actual_text.lower():
+                            if cond_type == "element_text_contains" and _norm_ws(expected_value) in _norm_ws(actual_text):
+                                self._last_condition_detail = {"current_url": current_screen, "actual_value": actual_text, "reason": f"Texto '{actual_text}' contém '{expected_value}'"}
                                 return True
                     except Exception:
                         pass
                 elif cond_type in ("url_contains", "url_not_contains"):
-                    current_screen = f"{getattr(self._driver, 'current_package', '') or ''}/{getattr(self._driver, 'current_activity', '') or ''}"
+                    last_actual = current_screen
                     matched = target.lower() in current_screen.lower()
                     if cond_type == "url_contains" and matched:
+                        self._last_condition_detail = {"current_url": current_screen, "actual_value": current_screen, "reason": f"Tela contém '{target}'"}
                         return True
                     if cond_type == "url_not_contains" and not matched:
+                        self._last_condition_detail = {"current_url": current_screen, "actual_value": current_screen, "reason": f"Tela não contém '{target}'"}
                         return True
             except Exception as eval_err:
                 logger.debug(f"🔀 [Appium IF] Check attempt notice: {eval_err}")
@@ -2576,4 +2618,21 @@ class AppiumExecutorService:
                 break
             time.sleep(0.35)
 
+        self._last_condition_detail = {
+            "current_url": f"{getattr(self._driver, 'current_package', '') or ''}/{getattr(self._driver, 'current_activity', '') or ''}",
+            "actual_value": last_actual,
+            "reason": f"Condição '{cond_type}' falsa após {timeout_ms}ms (alvo: '{target}')",
+        }
         return False
+
+    def capture_screenshot_b64_sync(self):
+        if not self._driver:
+            return None
+        try:
+            return self._driver.get_screenshot_as_base64()
+        except Exception as err:
+            logger.debug(f"📸 [Appium IF] Screenshot warning: {err}")
+            return None
+
+    async def capture_screenshot_b64(self):
+        return await asyncio.to_thread(self.capture_screenshot_b64_sync)

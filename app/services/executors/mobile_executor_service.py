@@ -233,26 +233,20 @@ class MobileExecutorService:
                                 for a in api_calls: all_steps.append({'data': a, 'type': 'api'})
 
                             for e in e2e_steps:
-                                if e.get('type') == 'api_request':
-                                    props = e.get('properties', {})
-                                    headers_val = props.get('headers', [])
-                                    if isinstance(headers_val, str):
-                                        try: headers_val = json.loads(headers_val)
-                                        except: headers_val = []
-                                    assertions_val = props.get('assertions', [])
-                                    if isinstance(assertions_val, str):
-                                        try: assertions_val = json.loads(assertions_val)
-                                        except: assertions_val = []
-                                    extracts_val = props.get('extracts', [])
-                                    if isinstance(extracts_val, str):
-                                        try: extracts_val = json.loads(extracts_val)
-                                        except: extracts_val = []
+                                if e.get('type') in ('api_request', 'api_call'):
+                                    from app.services.extraction_engine import collect_extract_rules, parse_json_list_field
+                                    props = e.get('properties', {}) or {}
+                                    headers_val = parse_json_list_field(props.get('headers') if props.get('headers') is not None else e.get('headers'))
+                                    params_val = parse_json_list_field(props.get('params') if props.get('params') is not None else e.get('params'))
+                                    assertions_val = parse_json_list_field(props.get('assertions') if props.get('assertions') is not None else e.get('assertions'))
+                                    extracts_val = collect_extract_rules(props, e)
                                     api_data = {
                                         'id': e.get('id'),
                                         'name': e.get('name', 'API Request (E2E)'),
                                         'method': props.get('method', 'GET'),
                                         'url': props.get('url', ''),
                                         'headers': headers_val,
+                                        'params': params_val,
                                         'body': props.get('body', ''),
                                         'assertions': assertions_val,
                                         'parallel': False,
@@ -617,12 +611,14 @@ class MobileExecutorService:
                                                         await asyncio.sleep(1)
                                                         
                                             # --- Extraction (delegated to extraction_engine) ---
-                                            extracts = step_data.get('extracts', [])
+                                            from app.services.extraction_engine import collect_extract_rules
+                                            extracts = collect_extract_rules(step_data)
                                             if extracts and not final_error_message:
                                                 extracted = process_extractions(
                                                     extracts, resp_headers, resp_json,
                                                     current_path_vars, lock=execution_lock,
-                                                    db=db, product_id=product_id, env_id=env_id
+                                                    db=db, product_id=product_id, env_id=env_id,
+                                                    resp_status=resp_status, resp_text=resp_text
                                                 )
                                                 final_variables.update(extracted)
                                 except Exception as outer_ex:

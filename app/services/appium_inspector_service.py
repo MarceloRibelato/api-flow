@@ -97,12 +97,17 @@ class AppiumInspectorService:
             merged_vars = {}
             try:
                 from app.services.flow_executor_service import FlowExecutorService
-                from app.models.flow_models import Environment
+                from app.services.environment_service import EnvironmentService
+                from app.models.environment_model import Environment
 
                 if environment_id is not None and db is not None:
                     env_obj = db.query(Environment).filter(Environment.id == environment_id).first()
                     if env_obj and env_obj.project_id:
                         persist_project_id = env_obj.project_id
+                elif environment_id is None and persist_project_id and db is not None:
+                    envs = EnvironmentService.get_by_project(db, persist_project_id)
+                    if envs:
+                        environment_id = envs[0].id
                 if db is not None and product_id is not None:
                     merged_vars = FlowExecutorService.get_merged_variables(db, product_id, environment_id)
             except Exception as var_init_err:
